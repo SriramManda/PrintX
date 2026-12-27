@@ -192,7 +192,7 @@ def update_settings(patch):
                 conn.execute(
                     "INSERT INTO qr_settings (key, value) VALUES (?, ?) "
                     "ON CONFLICT(key) DO UPDATE SET value = excluded.value;",
-                    (k, json.dumps(patch[k]))
+                    (k, json.dumps(val))
                 )
         conn.commit()
         conn.close()
