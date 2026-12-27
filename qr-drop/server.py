@@ -13,8 +13,10 @@ import json
 import mimetypes
 import os
 import re
+import secrets
 import socket
 import sqlite3
+import string
 import subprocess
 import tempfile
 import threading
@@ -41,6 +43,7 @@ DB_LOCK = threading.Lock()
 ALLOWED_EXTS = (".pdf", ".doc", ".docx", ".png", ".jpg", ".jpeg", ".webp", ".txt")
 
 DEFAULT_SETTINGS = {
+    "shop_id": "",
     "shop_name": "PrintX Counter",
     "bw_price": 2.0,
     "color_price": 10.0,
@@ -52,6 +55,12 @@ DEFAULT_SETTINGS = {
     "auto_print": False,
     "selected_printer": ""
 }
+
+
+def generate_shop_id():
+    alphabet = string.ascii_uppercase + string.digits
+    code = "".join(secrets.choice(alphabet) for _ in range(6))
+    return f"PX-{code}"
 
 
 def db_connect():
@@ -102,6 +111,7 @@ def init_db():
                 customer_name TEXT NOT NULL DEFAULT 'Walk-in Customer',
                 customer_phone TEXT NOT NULL DEFAULT '',
                 notes TEXT NOT NULL DEFAULT '',
+                shop_id TEXT NOT NULL DEFAULT '',
                 cost REAL NOT NULL DEFAULT 0.0,
                 status TEXT NOT NULL DEFAULT 'queued',
                 dispatch_note TEXT NOT NULL DEFAULT 'Waiting in queue',
@@ -113,10 +123,25 @@ def init_db():
                 value TEXT NOT NULL
             );
         """)
+        # Migrate older qr_jobs table if shop_id column is missing
+        cols = [r["name"] for r in conn.execute("PRAGMA table_info(qr_jobs);").fetchall()]
+        if "shop_id" not in cols:
+            conn.execute("ALTER TABLE qr_jobs ADD COLUMN shop_id TEXT NOT NULL DEFAULT '';")
+
         for k, v in DEFAULT_SETTINGS.items():
+            val = generate_shop_id() if k == "shop_id" else v
             conn.execute(
                 "INSERT OR IGNORE INTO qr_settings (key, value) VALUES (?, ?);",
-                (k, json.dumps(v))
+                (k, json.dumps(val))
+            )
+        # Ensure existing empty shop_id gets a real unique ID automatically
+        row = conn.execute("SELECT value FROM qr_settings WHERE key = 'shop_id';").fetchone()
+        existing_id = json.loads(row["value"]) if row else ""
+        if not existing_id:
+            conn.execute(
+                "INSERT INTO qr_settings (key, value) VALUES ('shop_id', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value;",
+                (json.dumps(generate_shop_id()),)
             )
         conn.commit()
         conn.close()
@@ -385,27 +410,38 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/info":
             s = get_settings()
             lan_ip = get_lan_ip()
+            sid = s.get("shop_id") or ""
             return self.send_json(200, {
+                "shop_id": sid,
                 "shop_name": s["shop_name"],
                 "lan_ip": lan_ip,
                 "port": PORT,
-                "scan_url": f"http://{lan_ip}:{PORT}/scan",
-                "local_scan_url": f"http://localhost:{PORT}/scan",
+                "scan_url": f"http://{lan_ip}:{PORT}/scan?shop={urllib.parse.quote(sid)}",
+                "local_scan_url": f"http://localhost:{PORT}/scan?shop={urllib.parse.quote(sid)}",
                 "settings": s,
                 "printers": list_printers(),
                 "storage": "SQLite",
                 "db_path": PRINTX_DB
             })
 
-        if path == "/api/qr":
-            target = qs.get("url", [f"http://{get_lan_ip()}:{PORT}/scan"])[0][:512]
+        if path in ("/api/qr", "/api/qr/download"):
+            s = get_settings()
+            sid = s.get("shop_id") or ""
+            default_url = f"http://{get_lan_ip()}:{PORT}/scan?shop={urllib.parse.quote(sid)}"
+            target = qs.get("url", [default_url])[0][:512]
             if not os.path.exists(QR_BIN):
                 return self.send_json(500, {"error": "QR generator missing"})
             with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tf:
                 tmp_png = tf.name
             try:
                 subprocess.check_call([QR_BIN, target, tmp_png], timeout=5)
-                return self.send_file_bytes(tmp_png, "image/png")
+                is_dl = (path == "/api/qr/download")
+                return self.send_file_bytes(
+                    tmp_png,
+                    "image/png",
+                    as_attachment=is_dl,
+                    download_name=f"PrintX-QR-{sid}.png" if is_dl else None
+                )
             except Exception as exc:
                 return self.send_json(500, {"error": str(exc)})
             finally:
@@ -498,6 +534,14 @@ class Handler(BaseHTTPRequestHandler):
             billable_pages = apply_page_range(detected_total, page_range)
 
             settings = get_settings()
+            owner_shop_id = settings.get("shop_id") or ""
+            submitted_shop_id = (form.getvalue("shop_id", "") or "").strip()
+            if owner_shop_id and submitted_shop_id and submitted_shop_id != owner_shop_id:
+                try:
+                    os.remove(stored_path)
+                except OSError:
+                    pass
+                return self.send_json(403, {"error": "This QR code does not match this shop (it may have been regenerated). Please scan the latest QR at the counter."})
             cost = calc_cost(billable_pages, copies, mode, sides, paper_size, binding, settings)
 
             with DB_LOCK:
@@ -524,6 +568,7 @@ class Handler(BaseHTTPRequestHandler):
                     "customer_name": customer_name,
                     "customer_phone": customer_phone,
                     "notes": notes,
+                    "shop_id": owner_shop_id,
                     "cost": cost,
                     "status": "queued",
                     "dispatch_note": "Waiting in queue",
@@ -539,14 +584,14 @@ class Handler(BaseHTTPRequestHandler):
                     INSERT INTO qr_jobs
                     (id, token_num, token, filename, stored_name, ext, size_bytes, total_pages, pages,
                      page_range, copies, mode, sides, paper_size, orientation, binding,
-                     customer_name, customer_phone, notes, cost, status, dispatch_note, created_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                     customer_name, customer_phone, notes, shop_id, cost, status, dispatch_note, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
                 """, (
                     job["id"], job["token_num"], job["token"], job["filename"], job["stored_name"],
                     job["ext"], job["size_bytes"], job["total_pages"], job["pages"], job["page_range"],
                     job["copies"], job["mode"], job["sides"], job["paper_size"], job["orientation"],
                     job["binding"], job["customer_name"], job["customer_phone"], job["notes"],
-                    job["cost"], job["status"], job["dispatch_note"], job["created_at"]
+                    job["shop_id"], job["cost"], job["status"], job["dispatch_note"], job["created_at"]
                 ))
                 upsert_print_ledger(conn, job, settings)
                 conn.commit()
@@ -588,6 +633,24 @@ class Handler(BaseHTTPRequestHandler):
                 conn.commit()
                 conn.close()
             return self.send_json(200, {"job": job})
+
+        if path == "/api/qr/regenerate":
+            new_id = generate_shop_id()
+            with DB_LOCK:
+                conn = db_connect()
+                conn.execute(
+                    "INSERT INTO qr_settings (key, value) VALUES ('shop_id', ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value = excluded.value;",
+                    (json.dumps(new_id),)
+                )
+                conn.commit()
+                conn.close()
+            lan_ip = get_lan_ip()
+            return self.send_json(200, {
+                "shop_id": new_id,
+                "scan_url": f"http://{lan_ip}:{PORT}/scan?shop={urllib.parse.quote(new_id)}",
+                "local_scan_url": f"http://localhost:{PORT}/scan?shop={urllib.parse.quote(new_id)}"
+            })
 
         if path == "/api/settings":
             length = int(self.headers.get("Content-Length", "0") or "0")

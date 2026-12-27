@@ -44,8 +44,17 @@
         <img id="qr-img" alt="PrintX QR Code">
       </div>
 
+      <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px; font-size:12px;">
+        <span style="color:var(--muted);">Unique Shop ID</span>
+        <strong id="shop-id-badge" style="font-family:ui-monospace,Menlo,monospace; color:#66a3ff;">Loading...</strong>
+      </div>
+
       <div class="url-chip" id="qr-url">Loading...</div>
-      <button class="btn full" id="btn-copy">Copy Scan URL</button>
+      <div style="display:grid; grid-template-columns:1fr 1fr; gap:8px; margin-bottom:8px;">
+        <a class="btn primary" id="btn-download-qr" href="/api/qr/download">Download QR PNG</a>
+        <button class="btn" id="btn-copy" type="button">Copy Scan URL</button>
+      </div>
+      <button class="btn full" id="btn-regen-qr" type="button">Generate New Unique QR ID</button>
 
       <div class="toggle-row">
         <span>Auto-Print via CUPS</span>
@@ -163,7 +172,9 @@
       if (!info) return;
       const url = qrMode === "wifi" ? info.scan_url : info.local_scan_url;
       document.getElementById("qr-url").textContent = url;
+      document.getElementById("shop-id-badge").textContent = info.shop_id || "";
       document.getElementById("qr-img").src = `/api/qr?url=${encodeURIComponent(url)}&t=${Date.now()}`;
+      document.getElementById("btn-download-qr").href = `/api/qr/download?url=${encodeURIComponent(url)}`;
     }
 
     async function loadInfo() {
@@ -328,6 +339,16 @@
         document.getElementById("btn-copy").textContent = "Copied!";
         setTimeout(() => document.getElementById("btn-copy").textContent = "Copy Scan URL", 1500);
       } catch (_) {}
+    });
+
+    document.getElementById("btn-regen-qr").addEventListener("click", async () => {
+      if (!confirm("Generate a new unique Shop ID and QR code? Old printed QR codes will stop matching this counter.")) return;
+      const res = await fetch("/api/qr/regenerate", { method: "POST" });
+      const d = await res.json();
+      info.shop_id = d.shop_id;
+      info.scan_url = d.scan_url;
+      info.local_scan_url = d.local_scan_url;
+      updateQR();
     });
 
     document.getElementById("auto-print-toggle").addEventListener("change", async (e) => {

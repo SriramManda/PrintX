@@ -16,7 +16,7 @@
         <span>Scan · Upload · Print</span>
       </div>
     </div>
-    <span class="pill">QR Drop</span>
+    <span class="pill" id="shop-pill">QR Drop</span>
   </header>
 
   <main class="scan-wrap">
@@ -139,6 +139,8 @@
   </main>
 
   <script>
+    const params = new URLSearchParams(window.location.search);
+    let shopId = params.get("shop") || "";
     let settings = { bw_price: 2, color_price: 10, duplex_discount_percent: 10, a3_multiplier: 2 };
     let mode = "BW";
     let sides = "ONE_SIDED";
@@ -176,6 +178,8 @@
 
     fetch("/api/info").then(r => r.json()).then(d => {
       document.getElementById("shop-name").textContent = d.shop_name;
+      if (!shopId) shopId = d.shop_id || "";
+      if (shopId) document.getElementById("shop-pill").textContent = shopId;
       settings = d.settings;
       document.getElementById("price-hint").textContent =
         `B&W ₹${settings.bw_price}/pg · Color ₹${settings.color_price}/pg · Duplex ${settings.duplex_discount_percent}% off`;
@@ -246,6 +250,7 @@
 
       const fd = new FormData();
       fd.append("file", file);
+      fd.append("shop_id", shopId);
       fd.append("copies", document.getElementById("copies").value);
       fd.append("manual_pages", document.getElementById("manual-pages").value);
       fd.append("mode", mode);
