@@ -1,0 +1,356 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>PrintX QR Drop — Shop Kiosk (SQLite Local Model)</title>
+  <link rel="icon" type="image/png" href="/icon.png">
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <img src="/icon.png" alt="PrintX">
+      <div>
+        <h1 id="shop-name">PrintX Counter</h1>
+        <span>QR Drop Kiosk · SQLite Synced · Local Model</span>
+      </div>
+    </div>
+    <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+      <button class="btn" id="btn-enable-alerts" type="button">Enable Sound &amp; Alerts</button>
+      <span class="pill green" id="db-pill">SQLite Ready</span>
+      <span class="pill amber" id="printer-pill">Checking printers...</span>
+      <a class="btn primary" href="/scan" target="_blank">Open /scan Preview →</a>
+    </div>
+  </header>
+
+  <div id="alert-banner" class="alert-banner" role="alert">
+    <span id="alert-text">New Print Job Received!</span>
+    <button type="button" onclick="document.getElementById('alert-banner').classList.remove('show')">OK</button>
+  </div>
+
+  <main class="kiosk-grid">
+    <!-- LEFT: Counter QR Code -->
+    <aside class="card">
+      <h2>Scan to Print</h2>
+      <p class="sub">Customers scan this QR code on their phone to drop PDFs, DOC/DOCX, or photos directly to this counter.</p>
+
+      <div class="seg" style="margin-bottom:10px;">
+        <button id="mode-wifi" class="active" type="button">Wi-Fi QR (Phone)</button>
+        <button id="mode-local" type="button">Localhost QR</button>
+      </div>
+
+      <div class="qr-box">
+        <img id="qr-img" alt="PrintX QR Code">
+      </div>
+
+      <div class="url-chip" id="qr-url">Loading...</div>
+      <button class="btn full" id="btn-copy">Copy Scan URL</button>
+
+      <div class="toggle-row">
+        <span>Auto-Print via CUPS</span>
+        <input type="checkbox" id="auto-print-toggle">
+      </div>
+      <div class="field" style="margin-top:12px;">
+        <label for="printer-select">Connected Printer</label>
+        <select id="printer-select">
+          <option value="">Simulated (No printer attached)</option>
+        </select>
+      </div>
+      <p class="sub" style="margin-bottom:0; margin-top:8px;">
+        Rates: B&amp;W <strong id="rate-bw">₹2.00</strong>/pg · Color <strong id="rate-color">₹10.00</strong>/pg · Duplex <strong id="rate-disc">10%</strong> off
+      </p>
+    </aside>
+
+    <!-- RIGHT: Incoming Job Queue -->
+    <section class="card">
+      <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:12px;">
+        <div>
+          <h2>Incoming Print Queue</h2>
+          <p class="sub" style="margin:0;">Stored in SQLite (<code>printx.db</code>) · Alerts chime instantly when a customer uploads.</p>
+        </div>
+        <button class="btn" id="btn-refresh">Refresh</button>
+      </div>
+
+      <div class="stats-row">
+        <div class="stat">
+          <span>WAITING</span>
+          <strong id="stat-queued">0</strong>
+        </div>
+        <div class="stat">
+          <span>READY / PRINTING</span>
+          <strong id="stat-active">0</strong>
+        </div>
+        <div class="stat">
+          <span>TOTAL XEROX ₹</span>
+          <strong id="stat-revenue">₹0.00</strong>
+        </div>
+      </div>
+
+      <div id="job-list" class="job-list">
+        <div class="empty">No print jobs yet. Scan the QR code or click <strong>Open /scan Preview →</strong> to test PDF, DOC, DOCX, or image uploads.</div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Preview Modal -->
+  <div id="preview-modal" class="modal-backdrop" onclick="if(event.target===this) closePreview()">
+    <div class="modal-box">
+      <div class="modal-head">
+        <strong id="preview-title">Document Preview</strong>
+        <div style="display:flex; gap:8px;">
+          <a id="preview-dl" class="btn" href="#">Download</a>
+          <button class="btn danger" type="button" onclick="closePreview()">Close</button>
+        </div>
+      </div>
+      <div class="modal-body" id="preview-body"></div>
+    </div>
+  </div>
+
+  <script>
+    let info = null;
+    let qrMode = "wifi";
+    let knownJobIds = null;
+    let alertsEnabled = true;
+    let audioCtx = null;
+    let bannerTimer = null;
+
+    function money(n) {
+      return `₹${Number(n || 0).toFixed(2)}`;
+    }
+
+    function escapeHtml(s) {
+      return String(s ?? "").replace(/[&<>"']/g, m => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[m]));
+    }
+
+    function playChime() {
+      if (!alertsEnabled) return;
+      try {
+        if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+        if (audioCtx.state === "suspended") audioCtx.resume();
+        const now = audioCtx.currentTime;
+        [660, 880].forEach((freq, i) => {
+          const osc = audioCtx.createOscillator();
+          const gain = audioCtx.createGain();
+          osc.type = "sine";
+          osc.frequency.value = freq;
+          gain.gain.setValueAtTime(0.001, now + i * 0.14);
+          gain.gain.exponentialRampToValueAtTime(0.16, now + i * 0.14 + 0.02);
+          gain.gain.exponentialRampToValueAtTime(0.001, now + i * 0.14 + 0.25);
+          osc.connect(gain);
+          gain.connect(audioCtx.destination);
+          osc.start(now + i * 0.14);
+          osc.stop(now + i * 0.14 + 0.26);
+        });
+      } catch (_) {}
+    }
+
+    function notifyNewJob(job) {
+      playChime();
+      const summary = `New Xerox Job #${job.token}: ${job.filename} (${job.pages} pg × ${job.copies}, ${job.mode === "COLOR" ? "Color" : "B&W"}) — Total ${money(job.cost)}`;
+      const banner = document.getElementById("alert-banner");
+      document.getElementById("alert-text").textContent = summary;
+      banner.classList.add("show");
+      clearTimeout(bannerTimer);
+      bannerTimer = setTimeout(() => banner.classList.remove("show"), 9000);
+
+      if ("Notification" in window && Notification.permission === "granted") {
+        new Notification("PrintX — New Print Job", { body: summary, icon: "/icon.png" });
+      }
+    }
+
+    function updateQR() {
+      if (!info) return;
+      const url = qrMode === "wifi" ? info.scan_url : info.local_scan_url;
+      document.getElementById("qr-url").textContent = url;
+      document.getElementById("qr-img").src = `/api/qr?url=${encodeURIComponent(url)}&t=${Date.now()}`;
+    }
+
+    async function loadInfo() {
+      const res = await fetch("/api/info");
+      info = await res.json();
+      document.getElementById("shop-name").textContent = info.shop_name;
+      document.getElementById("rate-bw").textContent = money(info.settings.bw_price);
+      document.getElementById("rate-color").textContent = money(info.settings.color_price);
+      document.getElementById("rate-disc").textContent = `${info.settings.duplex_discount_percent}%`;
+      document.getElementById("auto-print-toggle").checked = !!info.settings.auto_print;
+
+      const pSelect = document.getElementById("printer-select");
+      const pill = document.getElementById("printer-pill");
+      pSelect.innerHTML = `<option value="">Simulated (No printer attached)</option>`;
+      info.printers.forEach(p => {
+        const opt = document.createElement("option");
+        opt.value = p;
+        opt.textContent = p;
+        if (info.settings.selected_printer === p) opt.selected = true;
+        pSelect.appendChild(opt);
+      });
+      if (info.printers.length > 0) {
+        pill.textContent = `${info.printers.length} Printer Connected`;
+        pill.className = "pill green";
+      } else {
+        pill.textContent = "Simulated Printer Mode";
+        pill.className = "pill amber";
+      }
+      updateQR();
+    }
+
+    function openPreview(id, filename, ext) {
+      document.getElementById("preview-title").textContent = filename;
+      document.getElementById("preview-dl").href = `/api/jobs/${id}/file`;
+      const body = document.getElementById("preview-body");
+      const url = `/api/jobs/${id}/preview`;
+      if ([".png", ".jpg", ".jpeg", ".webp"].includes(ext)) {
+        body.innerHTML = `<img src="${url}" alt="${escapeHtml(filename)}">`;
+      } else if (ext === ".pdf" || ext === ".txt") {
+        body.innerHTML = `<iframe src="${url}" title="Preview"></iframe>`;
+      } else {
+        body.innerHTML = `<div style="text-align:center; padding:32px; color:#cbd5e1;">
+          <p style="font-size:15px; font-weight:700;">Word document preview not supported inline.</p>
+          <p style="font-size:13px; color:#98a2b3;">Click Download above to open ${escapeHtml(filename)} in Word / Pages.</p>
+        </div>`;
+      }
+      document.getElementById("preview-modal").classList.add("show");
+    }
+
+    function closePreview() {
+      document.getElementById("preview-modal").classList.remove("show");
+      document.getElementById("preview-body").innerHTML = "";
+    }
+
+    async function loadJobs() {
+      const res = await fetch("/api/jobs");
+      const data = await res.json();
+      const jobs = data.jobs || [];
+
+      if (knownJobIds !== null) {
+        const fresh = jobs.filter(j => !knownJobIds.has(j.id));
+        if (fresh.length > 0) notifyNewJob(fresh[0]);
+      }
+      knownJobIds = new Set(jobs.map(j => j.id));
+
+      const queued = jobs.filter(j => j.status === "queued").length;
+      const active = jobs.filter(j => j.status === "printing" || j.status === "ready").length;
+      const total = jobs.reduce((a, b) => a + Number(b.cost || 0), 0);
+
+      document.getElementById("stat-queued").textContent = queued;
+      document.getElementById("stat-active").textContent = active;
+      document.getElementById("stat-revenue").textContent = money(total);
+
+      const list = document.getElementById("job-list");
+      if (!jobs.length) {
+        list.innerHTML = `<div class="empty">No print jobs yet. Scan the QR code or click <strong>Open /scan Preview →</strong> to test PDF, DOC, DOCX, or image uploads.</div>`;
+        return;
+      }
+
+      list.innerHTML = jobs.map(j => `
+        <article class="job-card">
+          <div class="job-top">
+            <div>
+              <span class="token">#${escapeHtml(j.token)}</span>
+              <span class="status-badge status-${escapeHtml(j.status)}">${escapeHtml(j.status)}</span>
+              <div class="job-title">${escapeHtml(j.filename)}</div>
+              <div class="job-meta">${escapeHtml(j.customer_name)}${j.customer_phone ? " · " + escapeHtml(j.customer_phone) : ""} · ${escapeHtml(j.created_at)}</div>
+            </div>
+            <div style="text-align:right;">
+              <strong style="font-size:20px;">${money(j.cost)}</strong>
+              <div class="job-meta">${escapeHtml(j.dispatch_note)}</div>
+            </div>
+          </div>
+          <div class="spec-row">
+            <span class="spec">${j.pages} pg (${escapeHtml(j.page_range)})</span>
+            <span class="spec">${j.copies} ${j.copies === 1 ? "copy" : "copies"}</span>
+            <span class="spec">${j.mode === "COLOR" ? "Color" : "Black & White"}</span>
+            <span class="spec">${j.sides === "TWO_SIDED" ? "Two-sided (Duplex)" : "One-sided"}</span>
+            <span class="spec">${escapeHtml(j.paper_size)}</span>
+            <span class="spec">${j.orientation === "LANDSCAPE" ? "Landscape" : "Portrait"}</span>
+            ${j.binding !== "NONE" ? `<span class="spec">${escapeHtml(j.binding)}</span>` : ""}
+          </div>
+          ${j.notes ? `<div class="job-meta">Note: ${escapeHtml(j.notes)}</div>` : ""}
+          <div class="job-actions">
+            <div class="btn-row">
+              <button class="btn primary" onclick="setStatus('${j.id}', 'printing')">Print Now</button>
+              <button class="btn green" onclick="setStatus('${j.id}', 'ready')">Mark Ready</button>
+              <button class="btn" onclick="setStatus('${j.id}', 'paid')">Mark Paid</button>
+            </div>
+            <div class="btn-row">
+              <button class="btn" onclick="openPreview('${j.id}', '${escapeHtml(j.filename).replace(/'/g, "\\'")}', '${escapeHtml(j.ext || "")}')">Preview</button>
+              <a class="btn" href="/api/jobs/${j.id}/file">Download</a>
+              <button class="btn danger" onclick="deleteJob('${j.id}')">Delete</button>
+            </div>
+          </div>
+        </article>
+      `).join("");
+    }
+
+    async function setStatus(id, status) {
+      await fetch(`/api/jobs/${id}/status`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ status })
+      });
+      loadJobs();
+    }
+
+    async function deleteJob(id) {
+      if (!confirm("Delete this print job from queue and PrintX SQLite?")) return;
+      await fetch(`/api/jobs/${id}`, { method: "DELETE" });
+      loadJobs();
+    }
+
+    document.getElementById("btn-enable-alerts").addEventListener("click", async () => {
+      alertsEnabled = true;
+      playChime();
+      if ("Notification" in window && Notification.permission !== "granted") {
+        await Notification.requestPermission();
+      }
+      document.getElementById("btn-enable-alerts").textContent = "Alerts Active ✓";
+    });
+
+    document.getElementById("mode-wifi").addEventListener("click", () => {
+      qrMode = "wifi";
+      document.getElementById("mode-wifi").classList.add("active");
+      document.getElementById("mode-local").classList.remove("active");
+      updateQR();
+    });
+
+    document.getElementById("mode-local").addEventListener("click", () => {
+      qrMode = "local";
+      document.getElementById("mode-local").classList.add("active");
+      document.getElementById("mode-wifi").classList.remove("active");
+      updateQR();
+    });
+
+    document.getElementById("btn-copy").addEventListener("click", async () => {
+      const url = document.getElementById("qr-url").textContent;
+      try {
+        await navigator.clipboard.writeText(url);
+        document.getElementById("btn-copy").textContent = "Copied!";
+        setTimeout(() => document.getElementById("btn-copy").textContent = "Copy Scan URL", 1500);
+      } catch (_) {}
+    });
+
+    document.getElementById("auto-print-toggle").addEventListener("change", async (e) => {
+      await fetch("/api/settings", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ auto_print: e.target.checked })
+      });
+    });
+
+    document.getElementById("printer-select").addEventListener("change", async (e) => {
+      await fetch("/api/settings", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ selected_printer: e.target.value })
+      });
+    });
+
+    document.getElementById("btn-refresh").addEventListener("click", loadJobs);
+
+    loadInfo();
+    loadJobs();
+    setInterval(loadJobs, 2000);
+  </script>
+</body>
+</html>

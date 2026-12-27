@@ -1,0 +1,638 @@
+#!/usr/bin/env python3
+"""
+PrintX QR Drop — Upgraded Local Model (SQLite + DOCX + Live Preview + Two-Way Alerts)
+NOT published anywhere — local only inside /Users/sriram/.gemini/antigravity/scratch/PrintX-QR-Model/
+
+Serves:
+  /      -> Shop Owner Kiosk (QR code, sound/popup alerts, live preview, SQLite queue)
+  /scan  -> Customer Mobile Drop (PDF/DOC/DOCX/Image upload, auto price, live status alerts)
+"""
+
+import cgi
+import json
+import mimetypes
+import os
+import re
+import socket
+import sqlite3
+import subprocess
+import tempfile
+import threading
+import time
+import urllib.parse
+import zipfile
+import xml.etree.ElementTree as ET
+from datetime import datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+ROOT = os.path.dirname(os.path.abspath(__file__))
+UPLOADS_DIR = os.path.join(ROOT, "uploads")
+PUBLIC_DIR = os.path.join(ROOT, "public")
+QR_BIN = os.path.join(ROOT, "make_qr")
+PRINTX_DB = os.path.expanduser("~/Library/Application Support/PrintX/printx.db")
+PORT = 8095
+
+os.makedirs(UPLOADS_DIR, exist_ok=True)
+os.makedirs(PUBLIC_DIR, exist_ok=True)
+os.makedirs(os.path.dirname(PRINTX_DB), exist_ok=True)
+
+DB_LOCK = threading.Lock()
+
+ALLOWED_EXTS = (".pdf", ".doc", ".docx", ".png", ".jpg", ".jpeg", ".webp", ".txt")
+
+DEFAULT_SETTINGS = {
+    "shop_name": "PrintX Counter",
+    "bw_price": 2.0,
+    "color_price": 10.0,
+    "duplex_discount_percent": 10,
+    "a3_multiplier": 2.0,
+    "staple_fee": 5.0,
+    "spiral_fee": 40.0,
+    "currency": "₹",
+    "auto_print": False,
+    "selected_printer": ""
+}
+
+
+def db_connect():
+    conn = sqlite3.connect(PRINTX_DB, timeout=10)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL;")
+    return conn
+
+
+def init_db():
+    with DB_LOCK:
+        conn = db_connect()
+        conn.executescript("""
+            CREATE TABLE IF NOT EXISTS print_jobs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                operator_id TEXT NOT NULL DEFAULT 'ADMIN',
+                computer_name TEXT NOT NULL,
+                printer_name TEXT NOT NULL,
+                document_name TEXT NOT NULL DEFAULT '',
+                source_job_key TEXT NOT NULL DEFAULT '' UNIQUE,
+                pages INTEGER NOT NULL DEFAULT 1,
+                print_type TEXT NOT NULL DEFAULT 'BW',
+                paper_size TEXT NOT NULL DEFAULT 'A4',
+                price_per_page REAL NOT NULL DEFAULT 2.0,
+                total_cost REAL NOT NULL DEFAULT 2.0,
+                needs_review INTEGER NOT NULL DEFAULT 0,
+                is_duplex INTEGER NOT NULL DEFAULT 0,
+                timestamp TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS qr_jobs (
+                id TEXT PRIMARY KEY,
+                token_num INTEGER NOT NULL UNIQUE,
+                token TEXT NOT NULL UNIQUE,
+                filename TEXT NOT NULL,
+                stored_name TEXT NOT NULL,
+                ext TEXT NOT NULL,
+                size_bytes INTEGER NOT NULL,
+                total_pages INTEGER NOT NULL DEFAULT 1,
+                pages INTEGER NOT NULL DEFAULT 1,
+                page_range TEXT NOT NULL DEFAULT 'all',
+                copies INTEGER NOT NULL DEFAULT 1,
+                mode TEXT NOT NULL DEFAULT 'BW',
+                sides TEXT NOT NULL DEFAULT 'ONE_SIDED',
+                paper_size TEXT NOT NULL DEFAULT 'A4',
+                orientation TEXT NOT NULL DEFAULT 'PORTRAIT',
+                binding TEXT NOT NULL DEFAULT 'NONE',
+                customer_name TEXT NOT NULL DEFAULT 'Walk-in Customer',
+                customer_phone TEXT NOT NULL DEFAULT '',
+                notes TEXT NOT NULL DEFAULT '',
+                cost REAL NOT NULL DEFAULT 0.0,
+                status TEXT NOT NULL DEFAULT 'queued',
+                dispatch_note TEXT NOT NULL DEFAULT 'Waiting in queue',
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS qr_settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+        """)
+        for k, v in DEFAULT_SETTINGS.items():
+            conn.execute(
+                "INSERT OR IGNORE INTO qr_settings (key, value) VALUES (?, ?);",
+                (k, json.dumps(v))
+            )
+        conn.commit()
+        conn.close()
+
+
+def get_settings():
+    with DB_LOCK:
+        conn = db_connect()
+        rows = conn.execute("SELECT key, value FROM qr_settings;").fetchall()
+        conn.close()
+    s = dict(DEFAULT_SETTINGS)
+    for r in rows:
+        try:
+            s[r["key"]] = json.loads(r["value"])
+        except Exception:
+            s[r["key"]] = r["value"]
+    return s
+
+
+def update_settings(patch):
+    with DB_LOCK:
+        conn = db_connect()
+        for k in ("shop_name", "bw_price", "color_price", "duplex_discount_percent",
+                  "a3_multiplier", "staple_fee", "spiral_fee", "auto_print", "selected_printer"):
+            if k in patch:
+                conn.execute(
+                    "INSERT INTO qr_settings (key, value) VALUES (?, ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value = excluded.value;",
+                    (k, json.dumps(patch[k]))
+                )
+        conn.commit()
+        conn.close()
+    return get_settings()
+
+
+def next_token_num(conn):
+    row = conn.execute("SELECT COALESCE(MAX(token_num), 100) + 1 AS nxt FROM qr_jobs;").fetchone()
+    return int(row["nxt"])
+
+
+def upsert_print_ledger(conn, job, settings):
+    total_pages = max(1, int(job["pages"]) * int(job["copies"]))
+    rate = round(float(job["cost"]) / total_pages, 2)
+    printer_name = settings.get("selected_printer") or "QR Drop Queue"
+    doc_label = f"[QR #{job['token']}] {job['filename']}"
+    key = f"QR:{job['token']}"
+    conn.execute("""
+        INSERT INTO print_jobs
+        (operator_id, computer_name, printer_name, document_name, source_job_key,
+         pages, print_type, paper_size, price_per_page, total_cost, needs_review, is_duplex, timestamp)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(source_job_key) DO UPDATE SET
+          printer_name = excluded.printer_name,
+          pages = excluded.pages,
+          print_type = excluded.print_type,
+          paper_size = excluded.paper_size,
+          price_per_page = excluded.price_per_page,
+          total_cost = excluded.total_cost,
+          is_duplex = excluded.is_duplex,
+          needs_review = excluded.needs_review;
+    """, (
+        job.get("customer_name") or "QR-CUSTOMER",
+        "QR Drop (Phone)",
+        printer_name,
+        doc_label,
+        key,
+        total_pages,
+        job["mode"],
+        job["paper_size"],
+        rate,
+        float(job["cost"]),
+        0 if job["status"] in ("ready", "paid") else 1,
+        1 if job["sides"] == "TWO_SIDED" else 0,
+        job["created_at"]
+    ))
+
+
+def get_lan_ip():
+    try:
+        out = subprocess.check_output(["ipconfig", "getifaddr", "en0"], stderr=subprocess.DEVNULL, timeout=2)
+        ip = out.decode().strip()
+        if ip:
+            return ip
+    except Exception:
+        pass
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("8.8.8.8", 80))
+        ip = s.getsockname()[0]
+        s.close()
+        return ip
+    except Exception:
+        return "127.0.0.1"
+
+
+def list_printers():
+    try:
+        out = subprocess.check_output(["lpstat", "-p"], stderr=subprocess.DEVNULL, timeout=3).decode("utf-8", "ignore")
+        printers = []
+        for line in out.splitlines():
+            parts = line.split()
+            if len(parts) >= 2 and parts[0] == "printer":
+                printers.append(parts[1])
+        return printers
+    except Exception:
+        return []
+
+
+def detect_total_pages(filepath, ext):
+    """Auto-count pages for PDF and DOCX without external packages."""
+    if ext == ".pdf":
+        try:
+            with open(filepath, "rb") as f:
+                raw = f.read(10 * 1024 * 1024)
+            # Filter out /Type /Pages (plural)
+            pages = re.findall(rb"/Type\s*/Page(?!\s*s)\b", raw)
+            if pages:
+                return max(1, len(pages)), True
+            # Fallback: /Count N inside root Pages dictionary
+            counts = [int(m) for m in re.findall(rb"/Count\s+(\d+)", raw)]
+            if counts:
+                return max(1, max(counts)), True
+        except Exception:
+            pass
+        return 1, False
+
+    if ext == ".docx":
+        try:
+            with zipfile.ZipFile(filepath, "r") as zf:
+                if "docProps/app.xml" in zf.namelist():
+                    root = ET.fromstring(zf.read("docProps/app.xml"))
+                    for elem in root.iter():
+                        if elem.tag.endswith("Pages") and elem.text and elem.text.strip().isdigit():
+                            return max(1, int(elem.text.strip())), True
+        except Exception:
+            pass
+        return 1, False
+
+    if ext == ".txt":
+        try:
+            with open(filepath, "r", encoding="utf-8", errors="ignore") as f:
+                lines = f.readlines()
+            return max(1, (len(lines) + 49) // 50), True
+        except Exception:
+            return 1, False
+
+    return 1, False
+
+
+def apply_page_range(total_pages, page_range):
+    if not page_range or page_range.strip().lower() in ("", "all"):
+        return total_pages
+    try:
+        selected = set()
+        for chunk in page_range.split(","):
+            chunk = chunk.strip()
+            if "-" in chunk:
+                a, b = chunk.split("-", 1)
+                ai, bi = max(1, int(a)), max(1, int(b))
+                if ai <= bi:
+                    selected.update(range(ai, min(bi, total_pages) + 1))
+            elif chunk.isdigit():
+                p = int(chunk)
+                if 1 <= p <= total_pages:
+                    selected.add(p)
+        if selected:
+            return len(selected)
+    except Exception:
+        pass
+    return total_pages
+
+
+def calc_cost(pages, copies, mode, sides, paper_size, binding, settings):
+    rate = float(settings["color_price"]) if mode == "COLOR" else float(settings["bw_price"])
+    if paper_size == "A3":
+        rate *= float(settings.get("a3_multiplier", 2.0))
+    total = pages * copies * rate
+    if sides == "TWO_SIDED":
+        disc = float(settings.get("duplex_discount_percent", 10)) / 100.0
+        total *= (1.0 - disc)
+    if binding == "STAPLE":
+        total += float(settings.get("staple_fee", 5.0))
+    elif binding == "SPIRAL":
+        total += float(settings.get("spiral_fee", 40.0))
+    return round(total, 2)
+
+
+def dispatch_to_printer(job, settings):
+    printers = list_printers()
+    target = settings.get("selected_printer") or (printers[0] if printers else "")
+    if not target:
+        return False, "No physical printer connected (simulated print ready)"
+    if job["ext"] in (".doc", ".docx"):
+        return False, f"Open/preview {job['filename']} in Word or Pages to print (CUPS prints PDF/images directly)"
+    fpath = os.path.join(UPLOADS_DIR, job["stored_name"])
+    if not os.path.exists(fpath):
+        return False, "Uploaded file missing"
+    cmd = ["lp", "-d", target, "-n", str(job["copies"])]
+    cmd += ["-o", "sides=two-sided-long-edge" if job["sides"] == "TWO_SIDED" else "sides=one-sided"]
+    if job["paper_size"] in ("A4", "A3", "Letter", "Legal"):
+        cmd += ["-o", f"media={job['paper_size']}"]
+    if job["mode"] == "BW":
+        cmd += ["-o", "ColorModel=Gray"]
+    if job.get("orientation") == "LANDSCAPE":
+        cmd += ["-o", "orientation-requested=4"]
+    if job.get("page_range") and job["page_range"].strip().lower() not in ("", "all"):
+        cmd += ["-o", f"page-ranges={job['page_range'].strip()}"]
+    cmd.append(fpath)
+    try:
+        subprocess.check_output(cmd, stderr=subprocess.STDOUT, timeout=10)
+        return True, f"Sent to {target}"
+    except Exception as exc:
+        return False, f"Printer dispatch note: {exc}"
+
+
+def row_to_dict(row):
+    return dict(row) if row is not None else None
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, format, *args):
+        pass
+
+    def send_json(self, code, payload):
+        body = json.dumps(payload).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def send_file_bytes(self, path, content_type=None, as_attachment=False, download_name=None):
+        if not os.path.isfile(path):
+            self.send_response(404)
+            self.end_headers()
+            return
+        with open(path, "rb") as f:
+            data = f.read()
+        ctype = content_type or mimetypes.guess_type(path)[0] or "application/octet-stream"
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        if download_name:
+            safe = re.sub(r'[^a-zA-Z0-9._ -]', "_", download_name)
+            disp = "attachment" if as_attachment else "inline"
+            self.send_header("Content-Disposition", f'{disp}; filename="{safe}"')
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self):
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+        qs = urllib.parse.parse_qs(parsed.query)
+
+        if path in ("/", "/kiosk", "/kiosk.html"):
+            return self.send_file_bytes(os.path.join(PUBLIC_DIR, "kiosk.html"), "text/html; charset=utf-8")
+        if path in ("/scan", "/scan/", "/scan.html"):
+            return self.send_file_bytes(os.path.join(PUBLIC_DIR, "scan.html"), "text/html; charset=utf-8")
+        if path == "/styles.css":
+            return self.send_file_bytes(os.path.join(PUBLIC_DIR, "styles.css"), "text/css; charset=utf-8")
+        if path == "/icon.png":
+            return self.send_file_bytes(os.path.join(PUBLIC_DIR, "icon.png"), "image/png")
+
+        if path == "/api/info":
+            s = get_settings()
+            lan_ip = get_lan_ip()
+            return self.send_json(200, {
+                "shop_name": s["shop_name"],
+                "lan_ip": lan_ip,
+                "port": PORT,
+                "scan_url": f"http://{lan_ip}:{PORT}/scan",
+                "local_scan_url": f"http://localhost:{PORT}/scan",
+                "settings": s,
+                "printers": list_printers(),
+                "storage": "SQLite",
+                "db_path": PRINTX_DB
+            })
+
+        if path == "/api/qr":
+            target = qs.get("url", [f"http://{get_lan_ip()}:{PORT}/scan"])[0][:512]
+            if not os.path.exists(QR_BIN):
+                return self.send_json(500, {"error": "QR generator missing"})
+            with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tf:
+                tmp_png = tf.name
+            try:
+                subprocess.check_call([QR_BIN, target, tmp_png], timeout=5)
+                return self.send_file_bytes(tmp_png, "image/png")
+            except Exception as exc:
+                return self.send_json(500, {"error": str(exc)})
+            finally:
+                try:
+                    os.remove(tmp_png)
+                except OSError:
+                    pass
+
+        if path == "/api/jobs":
+            token = qs.get("token", [None])[0]
+            with DB_LOCK:
+                conn = db_connect()
+                if token:
+                    row = conn.execute("SELECT * FROM qr_jobs WHERE token = ?;", (token,)).fetchone()
+                    conn.close()
+                    return self.send_json(200 if row else 404, row_to_dict(row) or {"error": "Job not found"})
+                rows = conn.execute("SELECT * FROM qr_jobs ORDER BY token_num DESC;").fetchall()
+                conn.close()
+            return self.send_json(200, {"jobs": [row_to_dict(r) for r in rows], "settings": get_settings()})
+
+        m = re.match(r"^/api/jobs/([^/]+)/(file|preview)$", path)
+        if m:
+            job_id, kind = m.group(1), m.group(2)
+            with DB_LOCK:
+                conn = db_connect()
+                row = conn.execute("SELECT * FROM qr_jobs WHERE id = ?;", (job_id,)).fetchone()
+                conn.close()
+            if not row:
+                return self.send_json(404, {"error": "Job not found"})
+            return self.send_file_bytes(
+                os.path.join(UPLOADS_DIR, row["stored_name"]),
+                as_attachment=(kind == "file"),
+                download_name=row["filename"]
+            )
+
+        self.send_response(404)
+        self.end_headers()
+
+    def do_POST(self):
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+
+        if path == "/api/upload":
+            ctype = self.headers.get("Content-Type", "")
+            if "multipart/form-data" not in ctype:
+                return self.send_json(400, {"error": "Expected multipart/form-data"})
+            form = cgi.FieldStorage(
+                fp=self.rfile,
+                headers=self.headers,
+                environ={"REQUEST_METHOD": "POST", "CONTENT_TYPE": ctype}
+            )
+            if "file" not in form or not getattr(form["file"], "filename", ""):
+                return self.send_json(400, {"error": "Please select a PDF, DOC, DOCX, image, or TXT file."})
+
+            file_item = form["file"]
+            orig_name = os.path.basename(file_item.filename)
+            ext = os.path.splitext(orig_name.lower())[1]
+            if ext not in ALLOWED_EXTS:
+                return self.send_json(400, {"error": "Supported files: PDF, DOC, DOCX, JPG, PNG, WEBP, TXT"})
+
+            copies = max(1, min(200, int(form.getvalue("copies", "1") or "1")))
+            mode = "COLOR" if form.getvalue("mode", "BW") == "COLOR" else "BW"
+            sides = "TWO_SIDED" if form.getvalue("sides", "ONE_SIDED") == "TWO_SIDED" else "ONE_SIDED"
+            paper_size = form.getvalue("paper_size", "A4")
+            if paper_size not in ("A4", "A3", "Letter", "Legal"):
+                paper_size = "A4"
+            orientation = "LANDSCAPE" if form.getvalue("orientation", "PORTRAIT") == "LANDSCAPE" else "PORTRAIT"
+            page_range = (form.getvalue("page_range", "all") or "all").strip()[:40]
+            customer_name = (form.getvalue("customer_name", "Walk-in Customer") or "Walk-in Customer").strip()[:60]
+            customer_phone = (form.getvalue("customer_phone", "") or "").strip()[:24]
+            notes = (form.getvalue("notes", "") or "").strip()[:200]
+            binding = form.getvalue("binding", "NONE")
+            if binding not in ("NONE", "STAPLE", "SPIRAL"):
+                binding = "NONE"
+
+            job_id = str(int(time.time() * 1000))
+            stored_name = f"{job_id}{ext}"
+            stored_path = os.path.join(UPLOADS_DIR, stored_name)
+
+            raw_bytes = file_item.file.read()
+            if len(raw_bytes) > 25 * 1024 * 1024:
+                return self.send_json(400, {"error": "File too large (max 25 MB)."})
+            with open(stored_path, "wb") as f:
+                f.write(raw_bytes)
+
+            detected_total, was_auto = detect_total_pages(stored_path, ext)
+            manual_val = (form.getvalue("manual_pages", "") or "").strip()
+            if not was_auto and manual_val.isdigit():
+                detected_total = max(1, int(manual_val))
+            billable_pages = apply_page_range(detected_total, page_range)
+
+            settings = get_settings()
+            cost = calc_cost(billable_pages, copies, mode, sides, paper_size, binding, settings)
+
+            with DB_LOCK:
+                conn = db_connect()
+                token_num = next_token_num(conn)
+                token = f"PX-{token_num}"
+                job = {
+                    "id": job_id,
+                    "token_num": token_num,
+                    "token": token,
+                    "filename": orig_name,
+                    "stored_name": stored_name,
+                    "ext": ext,
+                    "size_bytes": len(raw_bytes),
+                    "total_pages": detected_total,
+                    "pages": billable_pages,
+                    "page_range": page_range,
+                    "copies": copies,
+                    "mode": mode,
+                    "sides": sides,
+                    "paper_size": paper_size,
+                    "orientation": orientation,
+                    "binding": binding,
+                    "customer_name": customer_name,
+                    "customer_phone": customer_phone,
+                    "notes": notes,
+                    "cost": cost,
+                    "status": "queued",
+                    "dispatch_note": "Waiting in queue",
+                    "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                }
+
+                if settings.get("auto_print"):
+                    ok, msg = dispatch_to_printer(job, settings)
+                    job["status"] = "printing" if ok else "queued"
+                    job["dispatch_note"] = msg
+
+                conn.execute("""
+                    INSERT INTO qr_jobs
+                    (id, token_num, token, filename, stored_name, ext, size_bytes, total_pages, pages,
+                     page_range, copies, mode, sides, paper_size, orientation, binding,
+                     customer_name, customer_phone, notes, cost, status, dispatch_note, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                """, (
+                    job["id"], job["token_num"], job["token"], job["filename"], job["stored_name"],
+                    job["ext"], job["size_bytes"], job["total_pages"], job["pages"], job["page_range"],
+                    job["copies"], job["mode"], job["sides"], job["paper_size"], job["orientation"],
+                    job["binding"], job["customer_name"], job["customer_phone"], job["notes"],
+                    job["cost"], job["status"], job["dispatch_note"], job["created_at"]
+                ))
+                upsert_print_ledger(conn, job, settings)
+                conn.commit()
+                conn.close()
+
+            job["auto_detected_pages"] = was_auto
+            job["synced_to_printx"] = True
+            return self.send_json(201, {"job": job})
+
+        m = re.match(r"^/api/jobs/([^/]+)/status$", path)
+        if m:
+            job_id = m.group(1)
+            length = int(self.headers.get("Content-Length", "0") or "0")
+            body = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
+            new_status = body.get("status", "")
+            if new_status not in ("queued", "printing", "ready", "paid"):
+                return self.send_json(400, {"error": "Invalid status"})
+            settings = get_settings()
+            with DB_LOCK:
+                conn = db_connect()
+                row = conn.execute("SELECT * FROM qr_jobs WHERE id = ?;", (job_id,)).fetchone()
+                if not row:
+                    conn.close()
+                    return self.send_json(404, {"error": "Job not found"})
+                job = dict(row)
+                job["status"] = new_status
+                if new_status == "printing":
+                    ok, msg = dispatch_to_printer(job, settings)
+                    job["dispatch_note"] = msg
+                elif new_status == "ready":
+                    job["dispatch_note"] = "Ready for pickup at counter"
+                elif new_status == "paid":
+                    job["dispatch_note"] = "Paid & handed over"
+                conn.execute(
+                    "UPDATE qr_jobs SET status = ?, dispatch_note = ? WHERE id = ?;",
+                    (job["status"], job["dispatch_note"], job_id)
+                )
+                upsert_print_ledger(conn, job, settings)
+                conn.commit()
+                conn.close()
+            return self.send_json(200, {"job": job})
+
+        if path == "/api/settings":
+            length = int(self.headers.get("Content-Length", "0") or "0")
+            body = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
+            return self.send_json(200, {"settings": update_settings(body)})
+
+        self.send_response(404)
+        self.end_headers()
+
+    def do_DELETE(self):
+        parsed = urllib.parse.urlparse(self.path)
+        m = re.match(r"^/api/jobs/([^/]+)$", parsed.path)
+        if m:
+            job_id = m.group(1)
+            with DB_LOCK:
+                conn = db_connect()
+                row = conn.execute("SELECT * FROM qr_jobs WHERE id = ?;", (job_id,)).fetchone()
+                if not row:
+                    conn.close()
+                    return self.send_json(404, {"error": "Job not found"})
+                fpath = os.path.join(UPLOADS_DIR, row["stored_name"])
+                if os.path.exists(fpath):
+                    try:
+                        os.remove(fpath)
+                    except OSError:
+                        pass
+                conn.execute("DELETE FROM qr_jobs WHERE id = ?;", (job_id,))
+                conn.execute("DELETE FROM print_jobs WHERE source_job_key = ?;", (f"QR:{row['token']}",))
+                conn.commit()
+                conn.close()
+            return self.send_json(200, {"deleted": job_id})
+        self.send_response(404)
+        self.end_headers()
+
+
+if __name__ == "__main__":
+    init_db()
+    server = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
+    lan = get_lan_ip()
+    print(f"PrintX QR Drop (SQLite Local Model — NOT PUBLISHED)")
+    print(f"  Database             : {PRINTX_DB}")
+    print(f"  Shop Kiosk Dashboard : http://localhost:{PORT}/")
+    print(f"  Customer Scan Page   : http://localhost:{PORT}/scan")
+    print(f"  Phone (same Wi-Fi)   : http://{lan}:{PORT}/scan")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\nStopped.")

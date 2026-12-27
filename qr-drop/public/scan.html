@@ -1,0 +1,303 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0">
+  <title>PrintX QR Drop — Upload &amp; Print</title>
+  <link rel="icon" type="image/png" href="/icon.png">
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <img src="/icon.png" alt="PrintX">
+      <div>
+        <h1 id="shop-name">PrintX Counter</h1>
+        <span>Scan · Upload · Print</span>
+      </div>
+    </div>
+    <span class="pill">QR Drop</span>
+  </header>
+
+  <main class="scan-wrap">
+    <!-- FORM VIEW -->
+    <section class="card" id="upload-card">
+      <h2>Send Document to Print</h2>
+      <p class="sub">Upload your PDF or photo, choose print settings, and get a pickup token instantly.</p>
+
+      <div id="error-box" class="error-msg"></div>
+
+      <form id="upload-form">
+        <label class="dropzone" id="dropzone">
+          <input type="file" id="file-input" accept=".pdf,.doc,.docx,.png,.jpg,.jpeg,.webp,.txt" required>
+          <strong id="file-label">Tap to choose PDF, DOC/DOCX, Photo, or Text</strong>
+          <span id="file-sub">Max 25 MB · Sent directly to this shop's counter</span>
+        </label>
+
+        <div class="row-2">
+          <div class="field">
+            <label for="copies">Copies</label>
+            <input type="number" id="copies" min="1" max="200" value="1" required>
+          </div>
+          <div class="field">
+            <label for="manual-pages">Pages (auto for PDF)</label>
+            <input type="number" id="manual-pages" min="1" max="999" value="1">
+          </div>
+        </div>
+
+        <div class="row-2">
+          <div class="field">
+            <label>Color Mode</label>
+            <div class="seg">
+              <button type="button" class="active" data-mode="BW">B&amp;W</button>
+              <button type="button" data-mode="COLOR">Color</button>
+            </div>
+          </div>
+          <div class="field">
+            <label>Sides</label>
+            <div class="seg">
+              <button type="button" class="active" data-sides="ONE_SIDED">One-sided</button>
+              <button type="button" data-sides="TWO_SIDED">Two-sided</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="row-2">
+          <div class="field">
+            <label for="paper-size">Paper Size</label>
+            <select id="paper-size">
+              <option value="A4">A4</option>
+              <option value="A3">A3 (2× rate)</option>
+              <option value="Letter">Letter</option>
+              <option value="Legal">Legal</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="orientation">Orientation</label>
+            <select id="orientation">
+              <option value="PORTRAIT">Portrait</option>
+              <option value="LANDSCAPE">Landscape</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="row-2">
+          <div class="field">
+            <label for="page-range">Page Range</label>
+            <input type="text" id="page-range" placeholder="All (or e.g. 1-3,5)" value="all">
+          </div>
+          <div class="field">
+            <label for="binding">Finishing</label>
+            <select id="binding">
+              <option value="NONE">None</option>
+              <option value="STAPLE">Staple (+₹5)</option>
+              <option value="SPIRAL">Spiral Binding (+₹40)</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="row-2">
+          <div class="field">
+            <label for="customer-name">Your Name</label>
+            <input type="text" id="customer-name" placeholder="Optional">
+          </div>
+          <div class="field">
+            <label for="customer-phone">Phone</label>
+            <input type="tel" id="customer-phone" placeholder="Optional">
+          </div>
+        </div>
+
+        <div class="field">
+          <label for="notes">Special Instructions</label>
+          <input type="text" id="notes" placeholder="Optional (e.g. thick cover page)">
+        </div>
+
+        <div class="price-bar">
+          <div>
+            <span>Estimated Total</span>
+            <div style="font-size:11px; color:var(--muted);" id="price-hint">B&amp;W ₹2/pg · Duplex 10% off</div>
+          </div>
+          <strong id="total-price">₹2.00</strong>
+        </div>
+
+        <button type="submit" class="btn primary full" id="submit-btn">Send to Printer Queue</button>
+      </form>
+    </section>
+
+    <!-- CONFIRMATION & LIVE STATUS VIEW -->
+    <section class="card token-card" id="status-card" style="display:none;">
+      <span class="status-badge status-queued" id="live-status">QUEUED</span>
+      <p class="sub" style="margin-top:12px; margin-bottom:2px;">Your PrintX Pickup Token</p>
+      <div class="token-big" id="token-display">#PX-101</div>
+      <p class="sub" id="status-detail">Sent to the counter queue. Please share this token to pick up your printout.</p>
+      <div class="price-bar" style="text-align:left;">
+        <span id="summary-text">1 page · 1 copy · B&amp;W</span>
+        <strong id="summary-cost">₹2.00</strong>
+      </div>
+      <button class="btn full" id="btn-new-job">Upload Another Document</button>
+    </section>
+  </main>
+
+  <script>
+    let settings = { bw_price: 2, color_price: 10, duplex_discount_percent: 10, a3_multiplier: 2 };
+    let mode = "BW";
+    let sides = "ONE_SIDED";
+    let activeToken = null;
+    let lastStatus = null;
+    let pollTimer = null;
+
+    function notifyCustomer(status, note) {
+      try { if (navigator.vibrate) navigator.vibrate([120, 60, 120]); } catch (_) {}
+      const detail = document.getElementById("status-detail");
+      if (status === "printing") {
+        detail.textContent = "Your document is printing now! " + (note || "");
+      } else if (status === "ready") {
+        detail.textContent = "Ready! Please show your token at the counter to collect your printout.";
+      } else if (status === "paid") {
+        detail.textContent = "Completed & paid. Thank you for using PrintX!";
+      } else {
+        detail.textContent = note || "Waiting in queue";
+      }
+    }
+
+    function updatePrice() {
+      const copies = Math.max(1, parseInt(document.getElementById("copies").value, 10) || 1);
+      const pages = Math.max(1, parseInt(document.getElementById("manual-pages").value, 10) || 1);
+      const paper = document.getElementById("paper-size").value;
+      const binding = document.getElementById("binding").value;
+      let rate = mode === "COLOR" ? settings.color_price : settings.bw_price;
+      if (paper === "A3") rate *= settings.a3_multiplier;
+      let total = pages * copies * rate;
+      if (sides === "TWO_SIDED") total *= (1 - settings.duplex_discount_percent / 100);
+      if (binding === "STAPLE") total += 5;
+      if (binding === "SPIRAL") total += 40;
+      document.getElementById("total-price").textContent = `₹${total.toFixed(2)}`;
+    }
+
+    fetch("/api/info").then(r => r.json()).then(d => {
+      document.getElementById("shop-name").textContent = d.shop_name;
+      settings = d.settings;
+      document.getElementById("price-hint").textContent =
+        `B&W ₹${settings.bw_price}/pg · Color ₹${settings.color_price}/pg · Duplex ${settings.duplex_discount_percent}% off`;
+      updatePrice();
+    });
+
+    document.getElementById("file-input").addEventListener("change", (e) => {
+      const f = e.target.files[0];
+      const dz = document.getElementById("dropzone");
+      if (f) {
+        dz.classList.add("has-file");
+        document.getElementById("file-label").textContent = f.name;
+        document.getElementById("file-sub").textContent = `${(f.size / 1024).toFixed(1)} KB · Ready to send`;
+      }
+    });
+
+    document.querySelectorAll("[data-mode]").forEach(btn => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll("[data-mode]").forEach(b => b.classList.remove("active"));
+        btn.classList.add("active");
+        mode = btn.dataset.mode;
+        updatePrice();
+      });
+    });
+
+    document.querySelectorAll("[data-sides]").forEach(btn => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll("[data-sides]").forEach(b => b.classList.remove("active"));
+        btn.classList.add("active");
+        sides = btn.dataset.sides;
+        updatePrice();
+      });
+    });
+
+    ["copies", "manual-pages", "paper-size", "binding"].forEach(id => {
+      document.getElementById(id).addEventListener("input", updatePrice);
+      document.getElementById(id).addEventListener("change", updatePrice);
+    });
+
+    async function pollStatus() {
+      if (!activeToken) return;
+      const res = await fetch(`/api/jobs?token=${encodeURIComponent(activeToken)}`);
+      if (!res.ok) return;
+      const j = await res.json();
+      const badge = document.getElementById("live-status");
+      badge.textContent = j.status.toUpperCase();
+      badge.className = `status-badge status-${j.status}`;
+      if (j.status !== lastStatus) {
+        lastStatus = j.status;
+        notifyCustomer(j.status, j.dispatch_note);
+      }
+    }
+
+    document.getElementById("upload-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const errBox = document.getElementById("error-box");
+      errBox.style.display = "none";
+      const file = document.getElementById("file-input").files[0];
+      if (!file) {
+        errBox.textContent = "Please choose a document or photo first.";
+        errBox.style.display = "block";
+        return;
+      }
+
+      const btn = document.getElementById("submit-btn");
+      btn.disabled = true;
+      btn.textContent = "Sending...";
+
+      const fd = new FormData();
+      fd.append("file", file);
+      fd.append("copies", document.getElementById("copies").value);
+      fd.append("manual_pages", document.getElementById("manual-pages").value);
+      fd.append("mode", mode);
+      fd.append("sides", sides);
+      fd.append("paper_size", document.getElementById("paper-size").value);
+      fd.append("orientation", document.getElementById("orientation").value);
+      fd.append("page_range", document.getElementById("page-range").value);
+      fd.append("binding", document.getElementById("binding").value);
+      fd.append("customer_name", document.getElementById("customer-name").value);
+      fd.append("customer_phone", document.getElementById("customer-phone").value);
+      fd.append("notes", document.getElementById("notes").value);
+
+      try {
+        const res = await fetch("/api/upload", { method: "POST", body: fd });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || "Upload failed");
+        const j = data.job;
+        activeToken = j.token;
+        lastStatus = j.status;
+        document.getElementById("upload-card").style.display = "none";
+        document.getElementById("status-card").style.display = "block";
+        document.getElementById("token-display").textContent = `#${j.token}`;
+        document.getElementById("summary-text").textContent =
+          `${j.pages} pg · ${j.copies} ${j.copies === 1 ? "copy" : "copies"} · ${j.mode === "COLOR" ? "Color" : "B&W"} · ${j.sides === "TWO_SIDED" ? "Two-sided" : "One-sided"}`;
+        document.getElementById("summary-cost").textContent = `₹${Number(j.cost).toFixed(2)}`;
+        pollStatus();
+        clearInterval(pollTimer);
+        pollTimer = setInterval(pollStatus, 2000);
+      } catch (err) {
+        errBox.textContent = err.message;
+        errBox.style.display = "block";
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "Send to Printer Queue";
+      }
+    });
+
+    document.getElementById("btn-new-job").addEventListener("click", () => {
+      clearInterval(pollTimer);
+      activeToken = null;
+      document.getElementById("upload-form").reset();
+      document.getElementById("dropzone").classList.remove("has-file");
+      document.getElementById("file-label").textContent = "Tap to choose PDF, DOC/DOCX, Photo, or Text";
+      document.getElementById("file-sub").textContent = "Max 25 MB · Sent directly to this shop's counter";
+      mode = "BW";
+      sides = "ONE_SIDED";
+      document.querySelectorAll("[data-mode]").forEach(b => b.classList.toggle("active", b.dataset.mode === "BW"));
+      document.querySelectorAll("[data-sides]").forEach(b => b.classList.toggle("active", b.dataset.sides === "ONE_SIDED"));
+      updatePrice();
+      document.getElementById("status-card").style.display = "none";
+      document.getElementById("upload-card").style.display = "block";
+    });
+  </script>
+</body>
+</html>
