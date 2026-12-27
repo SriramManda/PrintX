@@ -237,9 +237,24 @@
         <span class="spec">${escapeHtml(j.paper_size)}</span>
         ${j.binding !== "NONE" ? `<span class="spec">${escapeHtml(j.binding)}</span>` : ""}
       `;
-      document.getElementById("ap-method").value = j.payment_method && j.payment_method !== "NONE" ? j.payment_method : "UPI";
-      document.getElementById("ap-amount").value = Number(j.amount_paid > 0 ? j.amount_paid : j.cost).toFixed(2);
+      const methodEl = document.getElementById("ap-method");
+      const amountEl = document.getElementById("ap-amount");
+      methodEl.value = j.payment_method && j.payment_method !== "NONE" ? j.payment_method : "UPI";
+      amountEl.dataset.defaultCost = Number(j.amount_paid > 0 ? j.amount_paid : j.cost).toFixed(2);
+      syncApproveAmount();
       document.getElementById("approve-modal").classList.add("show");
+    }
+
+    function syncApproveAmount() {
+      const method = document.getElementById("ap-method").value;
+      const amountEl = document.getElementById("ap-amount");
+      if (method === "PENDING") {
+        amountEl.value = "0.00";
+        amountEl.disabled = true;
+      } else {
+        amountEl.disabled = false;
+        amountEl.value = amountEl.dataset.defaultCost || "0.00";
+      }
     }
 
     function closeApproveModal() {
@@ -483,6 +498,7 @@
       });
     });
 
+    document.getElementById("ap-method").addEventListener("change", syncApproveAmount);
     document.getElementById("btn-refresh").addEventListener("click", loadJobs);
 
     loadInfo();

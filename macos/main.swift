@@ -212,6 +212,22 @@ final class PrintXDatabase {
         }
     }
 
+    func getCupsQRKeys() -> Set<String> {
+        queue.sync {
+            var keys = Set<String>()
+            var stmt: OpaquePointer?
+            defer { sqlite3_finalize(stmt) }
+            // Ensure table exists before querying
+            sqlite3_exec(db, "CREATE TABLE IF NOT EXISTS cups_qr_map (cups_job_key TEXT PRIMARY KEY, qr_token TEXT NOT NULL, created_at TEXT NOT NULL);", nil, nil, nil)
+            if sqlite3_prepare_v2(db, "SELECT cups_job_key FROM cups_qr_map;", -1, &stmt, nil) == SQLITE_OK {
+                while sqlite3_step(stmt) == SQLITE_ROW {
+                    keys.insert(colText(stmt, 0))
+                }
+            }
+            return keys
+        }
+    }
+
     func getPrintJobs() -> [PrintJob] {
         queue.sync {
             var result: [PrintJob] = []
@@ -517,11 +533,14 @@ final class AppStore: ObservableObject {
     func scanCUPS() {
         let foundPrinters = CUPSMonitor.installedPrinters()
         let detected = CUPSMonitor.recentJobs()
+        let qrMappedKeys = db.getCupsQRKeys()
         let host = Host.current().localizedName ?? "Mac"
         let currentSettings = db.getSettings()
         var insertedCount = 0
 
         for j in detected {
+            // Skip CUPS jobs already dispatched and billed by QR Drop (prevents double billing)
+            if qrMappedKeys.contains(j.key) { continue }
             let rate = currentSettings.bwPricePerPage
             let job = PrintJob(
                 id: 0,

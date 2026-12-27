@@ -130,6 +130,12 @@ def init_db():
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS cups_qr_map (
+                cups_job_key TEXT PRIMARY KEY,
+                qr_token TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
         """)
         # Migrate older qr_jobs tables safely
         cols = [r["name"] for r in conn.execute("PRAGMA table_info(qr_jobs);").fetchall()]
@@ -269,13 +275,22 @@ def fifo_print_worker():
                 conn.close()
             if row:
                 job = dict(row)
-                ok, msg = dispatch_to_printer(job, settings)
+                ok, msg, cups_key = dispatch_to_printer(job, settings)
                 with DB_LOCK:
                     conn = db_connect()
+                    if cups_key:
+                        conn.execute(
+                            "INSERT OR REPLACE INTO cups_qr_map (cups_job_key, qr_token, created_at) VALUES (?, ?, ?);",
+                            (cups_key, job["token"], datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+                        )
+                    # Revert to queued on real printer error so the owner sees it needs action
+                    new_status = job["status"] if ok else "queued"
+                    job["status"] = new_status
                     conn.execute(
-                        "UPDATE qr_jobs SET dispatch_note = ? WHERE id = ?;",
-                        (msg, job_id)
+                        "UPDATE qr_jobs SET status = ?, dispatch_note = ? WHERE id = ?;",
+                        (new_status, msg, job_id)
                     )
+                    upsert_print_ledger(conn, job, settings)
                     conn.commit()
                     conn.close()
         except Exception:
@@ -398,13 +413,13 @@ def dispatch_to_printer(job, settings):
     printers = list_printers()
     target = settings.get("selected_printer") or (printers[0] if printers else "")
     if not target:
-        return False, "No physical printer connected (simulated print ready)"
+        return True, "No physical printer connected (simulated print ready)", None
     if job["ext"] in (".doc", ".docx"):
-        return False, f"Open/preview {job['filename']} in Word or Pages to print (CUPS prints PDF/images directly)"
+        return False, f"Word doc requires manual print: download {job['filename']} and print from Word or Pages", None
     fpath = os.path.join(UPLOADS_DIR, job["stored_name"])
     if not os.path.exists(fpath):
-        return False, "Uploaded file missing"
-    cmd = ["lp", "-d", target, "-n", str(job["copies"])]
+        return False, "Uploaded file missing", None
+    cmd = ["lp", "-d", target, "-n", str(job["copies"]), "-t", f"PrintX_{job['token']}"]
     cmd += ["-o", "sides=two-sided-long-edge" if job["sides"] == "TWO_SIDED" else "sides=one-sided"]
     if job["paper_size"] in ("A4", "A3", "Letter", "Legal"):
         cmd += ["-o", f"media={job['paper_size']}"]
@@ -416,10 +431,13 @@ def dispatch_to_printer(job, settings):
         cmd += ["-o", f"page-ranges={job['page_range'].strip()}"]
     cmd.append(fpath)
     try:
-        subprocess.check_output(cmd, stderr=subprocess.STDOUT, timeout=10)
-        return True, f"Sent to {target}"
+        out = subprocess.check_output(cmd, stderr=subprocess.STDOUT, timeout=12).decode("utf-8", "ignore")
+        # Extract CUPS job id (e.g. "request id is HP_LaserJet-42 (1 file(s))") to prevent double billing
+        m = re.search(r"request id is\s+(\S+)", out)
+        cups_key = f"CUPS:{m.group(1)}" if m else None
+        return True, f"Sent to {target}" + (f" ({m.group(1)})" if m else ""), cups_key
     except Exception as exc:
-        return False, f"Printer dispatch note: {exc}"
+        return False, f"Printer error (requeued): {exc}", None
 
 
 def row_to_dict(row):
@@ -494,6 +512,14 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_file_bytes(os.path.join(PUBLIC_DIR, "styles.css"), "text/css; charset=utf-8")
         if path == "/icon.png":
             return self.send_file_bytes(os.path.join(PUBLIC_DIR, "icon.png"), "image/png")
+
+        if path == "/api/health":
+            return self.send_json(200, {
+                "ok": True,
+                "shop_id": get_settings().get("shop_id", ""),
+                "queue_depth": PRINT_QUEUE.qsize(),
+                "printers_count": len(list_printers())
+            })
 
         if path == "/api/info":
             s = get_settings()
@@ -804,8 +830,15 @@ class Handler(BaseHTTPRequestHandler):
                 job = dict(row)
                 job["status"] = new_status
                 if new_status == "printing":
-                    ok, msg = dispatch_to_printer(job, settings)
+                    ok, msg, cups_key = dispatch_to_printer(job, settings)
                     job["dispatch_note"] = msg
+                    if cups_key:
+                        conn.execute(
+                            "INSERT OR REPLACE INTO cups_qr_map (cups_job_key, qr_token, created_at) VALUES (?, ?, ?);",
+                            (cups_key, job["token"], datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+                        )
+                    if not ok:
+                        job["status"] = "queued"
                 elif new_status == "ready":
                     job["dispatch_note"] = "Ready for pickup at counter"
                 elif new_status == "paid":
