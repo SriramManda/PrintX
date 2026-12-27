@@ -10,6 +10,7 @@ Native macOS edition of **PrintX** built with **SwiftUI**, **CUPS** print monito
 - **Reports** — Revenue breakdown (B&W vs Color pages, print vs service totals) and CSV export.
 - **Settings** — Configurable shop name, B&W rate, Color rate, currency (`INR`, `USD`, `EUR`, `GBP`), and monitoring toggle.
 - **Local SQLite Database** — Stored at `~/Library/Application Support/PrintX/printx.db`, matching `PrintXCore` defaults (`₹2.00` B&W, `₹10.00` Color).
+- **QR Drop Integration** — Dashboard button opens the local **PrintX QR Drop** kiosk (`http://localhost:8095/`), which writes incoming customer jobs directly into the same `printx.db` database.
 
 ## Build from Source
 

@@ -796,6 +796,13 @@ struct DashboardView: View {
                             .foregroundColor(.secondary)
                     }
                     Spacer()
+                    Button(action: {
+                        if let url = URL(string: "http://localhost:8095/") {
+                            NSWorkspace.shared.open(url)
+                        }
+                    }) {
+                        Label("Open QR Drop", systemImage: "qrcode")
+                    }
                     Button(action: { store.scanCUPS() }) {
                         Label("Refresh CUPS", systemImage: "arrow.clockwise")
                     }

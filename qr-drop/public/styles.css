@@ -20,6 +20,10 @@ html, body {
   color: var(--text);
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
   min-height: 100vh;
+  min-height: 100dvh;
+  overflow-x: hidden;
+  touch-action: pan-y;
+  -webkit-overflow-scrolling: touch;
 }
 
 a { color: #66a3ff; text-decoration: none; }
@@ -311,3 +315,14 @@ a { color: #66a3ff; text-decoration: none; }
 }
 .modal-body iframe { width: 100%; height: 100%; border: 0; background: #fff; }
 .modal-body img { max-width: 100%; max-height: 100%; object-fit: contain; }
+
+@media (max-width: 600px) {
+  .topbar { padding: 12px 14px; gap: 8px; }
+  .kiosk-grid { padding: 0 12px 28px; gap: 14px; margin: 14px auto; }
+  .card { padding: 15px; }
+  .stats-row { gap: 8px; }
+  .stat { padding: 10px; }
+  .stat strong { font-size: 20px; }
+  .scan-wrap { padding: 12px 12px 36px; }
+  .row-2 { grid-template-columns: 1fr; gap: 0; }
+}

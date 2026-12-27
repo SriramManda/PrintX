@@ -1,13 +1,14 @@
 # PrintX QR Drop
 
-Local drop to shop printing module for PrintX. Customers scan a QR code on the shop laptop, upload a PDF, DOC, DOCX, image, or text file from their phone browser, choose print settings, and receive a pickup token while the shop owner gets an instant alert with the total cost.
+Local drop to shop printing module for PrintX. Each shop automatically receives a unique Shop ID and downloadable QR code. Customers scan the QR code on their phone browser, upload a PDF, DOC, DOCX, image, or text file, select print options, and notify the owner directly with the exact total cost.
 
 ## Architecture
 
-1. Customer scans the counter QR code and opens `/scan` in their phone browser (no app installation required).
-2. The local Python server validates the upload, auto counts pages for PDF, DOCX, and TXT files, and computes the exact price.
-3. Both the queue (`qr_jobs`) and settings (`qr_settings`) are stored in the same SQLite database used by PrintX for macOS (`~/Library/Application Support/PrintX/printx.db`), with automatic syncing into `print_jobs`.
-4. The shop kiosk (`/`) plays a sound chime, displays an alert banner, shows a desktop notification with the total price, supports inline file preview, and dispatches PDF and image jobs to CUPS (`lp`) when a printer is connected.
+1. On first run, the server generates a unique persistent `shop_id` (for example `PX-1GWLC8`) and stores it in SQLite (`qr_settings`).
+2. The shop kiosk (`/`) displays the QR code encoding `?shop=<shop_id>`, provides a one click **Download QR PNG** button (`/api/qr/download`), and lets the owner rotate or revoke old QR codes with **Generate New Unique QR ID** (`/api/qr/regenerate`).
+3. Customers scan the QR code to open `/scan?shop=<shop_id>` in their phone browser (no app install needed). Uploads are validated against `shop_id` (mismatched or revoked QR codes return HTTP `403`).
+4. Both the queue (`qr_jobs`) and settings (`qr_settings`) live in the same SQLite database used by PrintX for macOS (`~/Library/Application Support/PrintX/printx.db`), with automatic syncing into `print_jobs`.
+5. The owner kiosk plays a sound chime, shows an alert banner, triggers a desktop popup notification with the total cost, offers inline preview for PDF, image, and text files, and dispatches PDF and image jobs to CUPS (`lp`) when a printer is connected.
 
 ## Supported Files and Options
 
@@ -29,7 +30,7 @@ Start the server:
 python3 server.py
 ```
 
-Open `http://localhost:8095/` on the shop laptop and display the QR code. Phones on the same Wi-Fi network can scan the QR code to open `http://<LAN_IP>:8095/scan`.
+Open `http://localhost:8095/` on the shop laptop to view and download your unique QR code. Phones on the same Wi-Fi network can scan the QR code to open `http://<LAN_IP>:8095/scan?shop=<SHOP_ID>`.
 
 ## Notes
 
