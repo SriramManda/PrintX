@@ -480,8 +480,10 @@ final class AppStore: ObservableObject {
     @Published var printers: [String] = []
     @Published var monitoringActive: Bool = true
     @Published var lastScanStatus: String = "Monitoring CUPS spooler..."
+    @Published var qrDropStatus: String = "Starting QR Drop..."
 
     private var timer: Timer?
+    private var qrServerProcess: Process?
 
     private static let isoFormatter: DateFormatter = {
         let f = DateFormatter()
@@ -507,10 +509,70 @@ final class AppStore: ObservableObject {
         reloadAll()
         scanCUPS()
         startTimer()
+        ensureQRDropRunning()
     }
 
     deinit {
         timer?.invalidate()
+        stopQRDrop()
+    }
+
+    func ensureQRDropRunning() {
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            guard let self = self else { return }
+            if self.isQRDropHealthy() {
+                DispatchQueue.main.async { self.qrDropStatus = "QR Drop active (localhost:8095)" }
+                return
+            }
+            guard let resURL = Bundle.main.resourceURL else { return }
+            let scriptURL = resURL.appendingPathComponent("qr-drop/server.py")
+            guard FileManager.default.fileExists(atPath: scriptURL.path) else {
+                DispatchQueue.main.async { self.qrDropStatus = "QR Drop script not bundled" }
+                return
+            }
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+            proc.arguments = [scriptURL.path]
+            proc.currentDirectoryURL = scriptURL.deletingLastPathComponent()
+            proc.standardOutput = Pipe()
+            proc.standardError = Pipe()
+            do {
+                try proc.run()
+                self.qrServerProcess = proc
+                Thread.sleep(forTimeInterval: 1.0)
+                let ok = self.isQRDropHealthy()
+                DispatchQueue.main.async {
+                    self.qrDropStatus = ok ? "QR Drop active (localhost:8095)" : "QR Drop starting..."
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    self.qrDropStatus = "Could not start QR Drop"
+                }
+            }
+        }
+    }
+
+    func stopQRDrop() {
+        if let proc = qrServerProcess, proc.isRunning {
+            proc.terminate()
+            qrServerProcess = nil
+        }
+    }
+
+    private func isQRDropHealthy() -> Bool {
+        guard let url = URL(string: "http://127.0.0.1:8095/api/health") else { return false }
+        var req = URLRequest(url: url, timeoutInterval: 1.5)
+        req.httpMethod = "GET"
+        let sem = DispatchSemaphore(value: 0)
+        var ok = false
+        URLSession.shared.dataTask(with: req) { _, resp, _ in
+            if let http = resp as? HTTPURLResponse, http.statusCode == 200 {
+                ok = true
+            }
+            sem.signal()
+        }.resume()
+        _ = sem.wait(timeout: .now() + 2.0)
+        return ok
     }
 
     func reloadAll() {
@@ -751,6 +813,10 @@ struct ContentView: View {
                         .font(.system(size: 10))
                         .foregroundColor(.secondary)
                         .lineLimit(2)
+                    Text(store.qrDropStatus)
+                        .font(.system(size: 10))
+                        .foregroundColor(.blue)
+                        .lineLimit(1)
                 }
                 .padding(14)
             }
@@ -1265,8 +1331,14 @@ struct SettingsView: View {
 // MARK: - App Entry
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
+    var onTerminate: (() -> Void)?
+
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         true
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        onTerminate?()
     }
 }
 
@@ -1279,6 +1351,11 @@ struct PrintXApp: App {
         WindowGroup("PrintX") {
             ContentView()
                 .environmentObject(store)
+                .onAppear {
+                    appDelegate.onTerminate = { [weak store] in
+                        store?.stopQRDrop()
+                    }
+                }
         }
         .defaultSize(width: 1080, height: 700)
     }

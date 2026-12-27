@@ -12,6 +12,7 @@ import cgi
 import json
 import mimetypes
 import os
+import platform
 import queue
 import re
 import secrets
@@ -30,15 +31,16 @@ from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
-UPLOADS_DIR = os.path.join(ROOT, "uploads")
+DATA_DIR = os.path.expanduser("~/Library/Application Support/PrintX") if platform.system() == "Darwin" else os.path.join(os.path.expanduser("~"), "PrintXData")
+UPLOADS_DIR = os.path.join(DATA_DIR, "qr-uploads")
 PUBLIC_DIR = os.path.join(ROOT, "public")
 QR_BIN = os.path.join(ROOT, "make_qr")
-PRINTX_DB = os.path.expanduser("~/Library/Application Support/PrintX/printx.db")
+PRINTX_DB = os.path.join(DATA_DIR, "printx.db")
 PORT = 8095
 
+os.makedirs(DATA_DIR, exist_ok=True)
 os.makedirs(UPLOADS_DIR, exist_ok=True)
 os.makedirs(PUBLIC_DIR, exist_ok=True)
-os.makedirs(os.path.dirname(PRINTX_DB), exist_ok=True)
 
 DB_LOCK = threading.Lock()
 PRINT_QUEUE = queue.Queue()
@@ -564,13 +566,20 @@ class Handler(BaseHTTPRequestHandler):
             sid = s.get("shop_id") or ""
             default_url = f"http://{get_lan_ip()}:{PORT}/scan?shop={urllib.parse.quote(sid)}"
             target = qs.get("url", [default_url])[0][:512]
-            if not os.path.exists(QR_BIN):
-                return self.send_json(500, {"error": "QR generator missing"})
+            is_dl = (path == "/api/qr/download")
             with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tf:
                 tmp_png = tf.name
             try:
-                subprocess.check_call([QR_BIN, target, tmp_png], timeout=5)
-                is_dl = (path == "/api/qr/download")
+                if os.path.exists(QR_BIN) and platform.system() == "Darwin":
+                    subprocess.check_call([QR_BIN, target, tmp_png], timeout=5)
+                else:
+                    # Cross-platform fallback (Windows / Linux) using Python qrcode if installed
+                    try:
+                        import qrcode
+                        img = qrcode.make(target)
+                        img.save(tmp_png)
+                    except ImportError:
+                        return self.send_json(500, {"error": "QR generator not installed. Run: pip install qrcode[pil]"})
                 return self.send_file_bytes(
                     tmp_png,
                     "image/png",
