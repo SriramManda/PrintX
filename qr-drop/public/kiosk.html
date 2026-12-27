@@ -20,7 +20,7 @@
       <button class="btn" id="btn-enable-alerts" type="button">Enable Sound &amp; Alerts</button>
       <span class="pill green" id="db-pill">SQLite Ready</span>
       <span class="pill amber" id="printer-pill">Checking printers...</span>
-      <a class="btn primary" href="/scan" target="_blank">Open /scan Preview →</a>
+      <a class="btn primary" id="open-scan-btn" href="/scan" target="_blank">Open /scan Preview →</a>
     </div>
   </header>
 
@@ -77,7 +77,8 @@
         </select>
       </div>
       <p class="sub" style="margin-bottom:0; margin-top:8px;">
-        Rates: B&amp;W <strong id="rate-bw">₹2.00</strong>/pg · Color <strong id="rate-color">₹10.00</strong>/pg · Duplex <strong id="rate-disc">10%</strong> off
+        Rates: B&amp;W <strong id="rate-bw">₹2.00</strong>/pg · Color <strong id="rate-color">₹10.00</strong>/pg<br>
+        Duplex (2+ pg): <strong id="rate-disc">10%</strong> off
       </p>
     </aside>
 
@@ -294,6 +295,7 @@
       document.getElementById("shop-id-badge").textContent = info.shop_id || "";
       document.getElementById("qr-img").src = `/api/qr?url=${encodeURIComponent(url)}&t=${Date.now()}`;
       document.getElementById("btn-download-qr").href = `/api/qr/download?url=${encodeURIComponent(url)}`;
+      document.getElementById("open-scan-btn").href = `/scan?shop=${encodeURIComponent(info.shop_id || "")}`;
     }
 
     async function loadInfo() {

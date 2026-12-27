@@ -401,13 +401,15 @@ def calc_cost(pages, copies, mode, sides, paper_size, binding, settings):
     if paper_size == "A3":
         rate *= float(settings.get("a3_multiplier", 2.0))
     total = pages * copies * rate
-    if sides == "TWO_SIDED":
+    # Duplex discount only applies when printing 2+ pages
+    if sides == "TWO_SIDED" and pages >= 2:
         disc = float(settings.get("duplex_discount_percent", 10)) / 100.0
         total *= (1.0 - disc)
+    # Finishing fee applies per copy (e.g. 3 spiral-bound copies = 3 bindings)
     if binding == "STAPLE":
-        total += float(settings.get("staple_fee", 5.0))
+        total += float(settings.get("staple_fee", 5.0)) * copies
     elif binding == "SPIRAL":
-        total += float(settings.get("spiral_fee", 40.0))
+        total += float(settings.get("spiral_fee", 40.0)) * copies
     return round(total, 2)
 
 

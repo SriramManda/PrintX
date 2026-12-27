@@ -162,17 +162,43 @@
       }
     }
 
+    function countRangePages(totalPages, rangeStr) {
+      const s = (rangeStr || "").trim().toLowerCase();
+      if (!s || s === "all") return totalPages;
+      const set = new Set();
+      for (const chunk of s.split(",")) {
+        const c = chunk.trim();
+        if (c.includes("-")) {
+          const [aStr, bStr] = c.split("-", 2);
+          const a = Math.max(1, parseInt(aStr, 10));
+          const b = Math.max(1, parseInt(bStr, 10));
+          if (!Number.isNaN(a) && !Number.isNaN(b) && a <= b) {
+            for (let p = a; p <= Math.min(b, totalPages); p++) set.add(p);
+          }
+        } else if (/^\d+$/.test(c)) {
+          const p = parseInt(c, 10);
+          if (p >= 1 && p <= totalPages) set.add(p);
+        }
+      }
+      return set.size > 0 ? set.size : totalPages;
+    }
+
     function updatePrice() {
       const copies = Math.max(1, parseInt(document.getElementById("copies").value, 10) || 1);
-      const pages = Math.max(1, parseInt(document.getElementById("manual-pages").value, 10) || 1);
+      const totalPages = Math.max(1, parseInt(document.getElementById("manual-pages").value, 10) || 1);
+      const billablePages = countRangePages(totalPages, document.getElementById("page-range").value);
       const paper = document.getElementById("paper-size").value;
       const binding = document.getElementById("binding").value;
       let rate = mode === "COLOR" ? settings.color_price : settings.bw_price;
       if (paper === "A3") rate *= settings.a3_multiplier;
-      let total = pages * copies * rate;
-      if (sides === "TWO_SIDED") total *= (1 - settings.duplex_discount_percent / 100);
-      if (binding === "STAPLE") total += 5;
-      if (binding === "SPIRAL") total += 40;
+      let total = billablePages * copies * rate;
+      // Duplex discount applies only when printing 2+ pages
+      if (sides === "TWO_SIDED" && billablePages >= 2) {
+        total *= (1 - settings.duplex_discount_percent / 100);
+      }
+      // Finishing fees apply per copy
+      if (binding === "STAPLE") total += 5 * copies;
+      if (binding === "SPIRAL") total += 40 * copies;
       document.getElementById("total-price").textContent = `₹${total.toFixed(2)}`;
     }
 
@@ -214,7 +240,7 @@
       });
     });
 
-    ["copies", "manual-pages", "paper-size", "binding"].forEach(id => {
+    ["copies", "manual-pages", "page-range", "paper-size", "binding"].forEach(id => {
       document.getElementById(id).addEventListener("input", updatePrice);
       document.getElementById(id).addEventListener("change", updatePrice);
     });
