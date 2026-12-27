@@ -12,6 +12,7 @@ import cgi
 import json
 import mimetypes
 import os
+import queue
 import re
 import secrets
 import socket
@@ -39,8 +40,9 @@ os.makedirs(PUBLIC_DIR, exist_ok=True)
 os.makedirs(os.path.dirname(PRINTX_DB), exist_ok=True)
 
 DB_LOCK = threading.Lock()
-
+PRINT_QUEUE = queue.Queue()
 ALLOWED_EXTS = (".pdf", ".doc", ".docx", ".png", ".jpg", ".jpeg", ".webp", ".txt")
+FILE_RETENTION_SECONDS = 24 * 60 * 60  # Auto-delete uploaded files after 24 hours
 
 DEFAULT_SETTINGS = {
     "shop_id": "",
@@ -113,6 +115,10 @@ def init_db():
                 notes TEXT NOT NULL DEFAULT '',
                 shop_id TEXT NOT NULL DEFAULT '',
                 cost REAL NOT NULL DEFAULT 0.0,
+                amount_paid REAL NOT NULL DEFAULT 0.0,
+                payment_status TEXT NOT NULL DEFAULT 'pending',
+                payment_method TEXT NOT NULL DEFAULT 'NONE',
+                approved_at TEXT NOT NULL DEFAULT '',
                 status TEXT NOT NULL DEFAULT 'queued',
                 dispatch_note TEXT NOT NULL DEFAULT 'Waiting in queue',
                 created_at TEXT NOT NULL
@@ -123,10 +129,18 @@ def init_db():
                 value TEXT NOT NULL
             );
         """)
-        # Migrate older qr_jobs table if shop_id column is missing
+        # Migrate older qr_jobs tables safely
         cols = [r["name"] for r in conn.execute("PRAGMA table_info(qr_jobs);").fetchall()]
-        if "shop_id" not in cols:
-            conn.execute("ALTER TABLE qr_jobs ADD COLUMN shop_id TEXT NOT NULL DEFAULT '';")
+        migrations = {
+            "shop_id": "TEXT NOT NULL DEFAULT ''",
+            "amount_paid": "REAL NOT NULL DEFAULT 0.0",
+            "payment_status": "TEXT NOT NULL DEFAULT 'pending'",
+            "payment_method": "TEXT NOT NULL DEFAULT 'NONE'",
+            "approved_at": "TEXT NOT NULL DEFAULT ''"
+        }
+        for col, ddl in migrations.items():
+            if col not in cols:
+                conn.execute(f"ALTER TABLE qr_jobs ADD COLUMN {col} {ddl};")
 
         for k, v in DEFAULT_SETTINGS.items():
             val = generate_shop_id() if k == "shop_id" else v
@@ -184,9 +198,12 @@ def next_token_num(conn):
 
 def upsert_print_ledger(conn, job, settings):
     total_pages = max(1, int(job["pages"]) * int(job["copies"]))
-    rate = round(float(job["cost"]) / total_pages, 2)
+    paid_val = float(job.get("amount_paid", 0.0) or 0.0)
+    recorded_cost = paid_val if job.get("payment_status") == "paid" and paid_val > 0 else float(job["cost"])
+    rate = round(recorded_cost / total_pages, 2)
     printer_name = settings.get("selected_printer") or "QR Drop Queue"
-    doc_label = f"[QR #{job['token']}] {job['filename']}"
+    pay_tag = f"{job.get('payment_method', 'NONE')}" if job.get("payment_status") == "paid" else "PENDING"
+    doc_label = f"[QR #{job['token']} {pay_tag}] {job['filename']}"
     key = f"QR:{job['token']}"
     conn.execute("""
         INSERT INTO print_jobs
@@ -194,6 +211,7 @@ def upsert_print_ledger(conn, job, settings):
          pages, print_type, paper_size, price_per_page, total_cost, needs_review, is_duplex, timestamp)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(source_job_key) DO UPDATE SET
+          document_name = excluded.document_name,
           printer_name = excluded.printer_name,
           pages = excluded.pages,
           print_type = excluded.print_type,
@@ -212,11 +230,50 @@ def upsert_print_ledger(conn, job, settings):
         job["mode"],
         job["paper_size"],
         rate,
-        float(job["cost"]),
-        0 if job["status"] in ("ready", "paid") else 1,
+        recorded_cost,
+        0 if job["status"] in ("printing", "ready", "paid") else 1,
         1 if job["sides"] == "TWO_SIDED" else 0,
         job["created_at"]
     ))
+
+
+def cleanup_old_files():
+    """Remove uploaded files older than 24 hours to bound disk usage and protect privacy."""
+    cutoff = time.time() - FILE_RETENTION_SECONDS
+    for name in os.listdir(UPLOADS_DIR):
+        fpath = os.path.join(UPLOADS_DIR, name)
+        if os.path.isfile(fpath) and os.path.getmtime(fpath) < cutoff:
+            try:
+                os.remove(fpath)
+            except OSError:
+                pass
+
+
+def fifo_print_worker():
+    """Single consumer FIFO queue so simultaneous uploads never collide on the printer."""
+    while True:
+        job_id = PRINT_QUEUE.get()
+        try:
+            settings = get_settings()
+            with DB_LOCK:
+                conn = db_connect()
+                row = conn.execute("SELECT * FROM qr_jobs WHERE id = ?;", (job_id,)).fetchone()
+                conn.close()
+            if row:
+                job = dict(row)
+                ok, msg = dispatch_to_printer(job, settings)
+                with DB_LOCK:
+                    conn = db_connect()
+                    conn.execute(
+                        "UPDATE qr_jobs SET dispatch_note = ? WHERE id = ?;",
+                        (msg, job_id)
+                    )
+                    conn.commit()
+                    conn.close()
+        except Exception:
+            pass
+        finally:
+            PRINT_QUEUE.task_done()
 
 
 def get_lan_ip():
@@ -570,36 +627,91 @@ class Handler(BaseHTTPRequestHandler):
                     "notes": notes,
                     "shop_id": owner_shop_id,
                     "cost": cost,
+                    "amount_paid": 0.0,
+                    "payment_status": "pending",
+                    "payment_method": "NONE",
+                    "approved_at": "",
                     "status": "queued",
-                    "dispatch_note": "Waiting in queue",
+                    "dispatch_note": "Waiting for owner approval",
                     "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                 }
 
+                # Final confirmation popup is respected unless auto_print is explicitly turned on
                 if settings.get("auto_print"):
-                    ok, msg = dispatch_to_printer(job, settings)
-                    job["status"] = "printing" if ok else "queued"
-                    job["dispatch_note"] = msg
+                    job["status"] = "printing"
+                    job["dispatch_note"] = "Queued for FIFO printer dispatch"
 
                 conn.execute("""
                     INSERT INTO qr_jobs
                     (id, token_num, token, filename, stored_name, ext, size_bytes, total_pages, pages,
                      page_range, copies, mode, sides, paper_size, orientation, binding,
-                     customer_name, customer_phone, notes, shop_id, cost, status, dispatch_note, created_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                     customer_name, customer_phone, notes, shop_id, cost, amount_paid,
+                     payment_status, payment_method, approved_at, status, dispatch_note, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
                 """, (
                     job["id"], job["token_num"], job["token"], job["filename"], job["stored_name"],
                     job["ext"], job["size_bytes"], job["total_pages"], job["pages"], job["page_range"],
                     job["copies"], job["mode"], job["sides"], job["paper_size"], job["orientation"],
                     job["binding"], job["customer_name"], job["customer_phone"], job["notes"],
-                    job["shop_id"], job["cost"], job["status"], job["dispatch_note"], job["created_at"]
+                    job["shop_id"], job["cost"], job["amount_paid"], job["payment_status"],
+                    job["payment_method"], job["approved_at"], job["status"], job["dispatch_note"],
+                    job["created_at"]
                 ))
                 upsert_print_ledger(conn, job, settings)
                 conn.commit()
                 conn.close()
 
+            if settings.get("auto_print"):
+                PRINT_QUEUE.put(job_id)
+
             job["auto_detected_pages"] = was_auto
             job["synced_to_printx"] = True
             return self.send_json(201, {"job": job})
+
+        m = re.match(r"^/api/jobs/([^/]+)/approve$", path)
+        if m:
+            job_id = m.group(1)
+            length = int(self.headers.get("Content-Length", "0") or "0")
+            body = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
+            payment_method = str(body.get("payment_method", "UPI")).upper()
+            if payment_method not in ("UPI", "CASH", "PENDING"):
+                payment_method = "PENDING"
+            payment_status = "pending" if payment_method == "PENDING" else "paid"
+            settings = get_settings()
+            now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            with DB_LOCK:
+                conn = db_connect()
+                row = conn.execute("SELECT * FROM qr_jobs WHERE id = ?;", (job_id,)).fetchone()
+                if not row:
+                    conn.close()
+                    return self.send_json(404, {"error": "Job not found"})
+                job = dict(row)
+                try:
+                    amount_paid = round(max(0.0, float(body.get("amount_paid", job["cost"]))), 2)
+                except Exception:
+                    amount_paid = float(job["cost"])
+                if payment_status == "pending":
+                    amount_paid = 0.0
+                job["payment_method"] = "NONE" if payment_method == "PENDING" else payment_method
+                job["payment_status"] = payment_status
+                job["amount_paid"] = amount_paid
+                job["approved_at"] = now_str
+                job["status"] = "printing"
+                job["dispatch_note"] = "Approved — queued for FIFO printer dispatch"
+                conn.execute("""
+                    UPDATE qr_jobs
+                    SET status = ?, dispatch_note = ?, payment_status = ?, payment_method = ?,
+                        amount_paid = ?, approved_at = ?
+                    WHERE id = ?;
+                """, (
+                    job["status"], job["dispatch_note"], job["payment_status"],
+                    job["payment_method"], job["amount_paid"], job["approved_at"], job_id
+                ))
+                upsert_print_ledger(conn, job, settings)
+                conn.commit()
+                conn.close()
+            PRINT_QUEUE.put(job_id)
+            return self.send_json(200, {"job": job, "queued_fifo": True})
 
         m = re.match(r"^/api/jobs/([^/]+)/status$", path)
         if m:
@@ -688,9 +800,11 @@ class Handler(BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     init_db()
+    cleanup_old_files()
+    threading.Thread(target=fifo_print_worker, daemon=True).start()
     server = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
     lan = get_lan_ip()
-    print(f"PrintX QR Drop (SQLite Local Model — NOT PUBLISHED)")
+    print(f"PrintX QR Drop (SQLite WAL + FIFO Queue + Final Approval Popup)")
     print(f"  Database             : {PRINTX_DB}")
     print(f"  Shop Kiosk Dashboard : http://localhost:{PORT}/")
     print(f"  Customer Scan Page   : http://localhost:{PORT}/scan")

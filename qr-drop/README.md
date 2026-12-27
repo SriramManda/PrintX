@@ -2,19 +2,33 @@
 
 Local drop to shop printing module for PrintX. Each shop automatically receives a unique Shop ID and downloadable QR code. Customers scan the QR code on their phone browser, upload a PDF, DOC, DOCX, image, or text file, select print options, and notify the owner directly with the exact total cost.
 
-## Architecture
+## Final Workflow
 
-1. On first run, the server generates a unique persistent `shop_id` (for example `PX-1GWLC8`) and stores it in SQLite (`qr_settings`).
-2. The shop kiosk (`/`) displays the QR code encoding `?shop=<shop_id>`, provides a one click **Download QR PNG** button (`/api/qr/download`), and lets the owner rotate or revoke old QR codes with **Generate New Unique QR ID** (`/api/qr/regenerate`).
-3. Customers scan the QR code to open `/scan?shop=<shop_id>` in their phone browser (no app install needed). Uploads are validated against `shop_id` (mismatched or revoked QR codes return HTTP `403`).
-4. Both the queue (`qr_jobs`) and settings (`qr_settings`) live in the same SQLite database used by PrintX for macOS (`~/Library/Application Support/PrintX/printx.db`), with automatic syncing into `print_jobs`.
-5. The owner kiosk plays a sound chime, shows an alert banner, triggers a desktop popup notification with the total cost, offers inline preview for PDF, image, and text files, and dispatches PDF and image jobs to CUPS (`lp`) when a printer is connected.
+1. On first run, the server generates a unique persistent `shop_id` (for example `PX-1GWLC8`) stored in SQLite (`qr_settings`).
+2. The owner kiosk (`/`) displays the QR code encoding `?shop=<shop_id>`, provides **Download QR PNG** (`/api/qr/download`), and lets the owner rotate or revoke old QR codes with **Generate New Unique QR ID** (`/api/qr/regenerate`).
+3. Customers scan the QR code to open `/scan?shop=<shop_id>` in their phone browser. Uploads are validated against `shop_id` (mismatched or revoked codes return HTTP `403`).
+4. When a job arrives, the owner hears a chime, sees an alert banner and desktop notification, and gets a **Final Confirmation Popup** showing the token, customer details, print specs, total cost, and payment method (`UPI`, `Cash`, or `Pending`).
+5. Clicking **Approve and Print Now** atomically writes `payment_status`, `payment_method`, `amount_paid`, and `approved_at` into both `qr_jobs` and `print_jobs` inside SQLite and pushes the job into a single consumer **FIFO print queue worker**.
+6. Uploaded files older than 24 hours are automatically removed on startup to protect privacy and bound disk usage.
 
-## Supported Files and Options
+## Protocols
 
-Files: PDF, DOC, DOCX, JPG, PNG, WEBP, TXT (up to 25 MB).
+Local shop Wi-Fi mode (offline, no internet required):
+* Phone to shop PC: HTTP multipart `POST` upload (`25 MB` max, strict extension allowlist).
+* Notifications: instant kiosk chime, banner, desktop popup, and customer status polling (upgradable to WebSocket).
+* Shop PC to printer: CUPS / IPP (port `631`) on macOS and Linux, Windows Spooler API / WMI on Windows, or RAW TCP (port `9100`).
 
-Options: copies, color or black and white, one sided or two sided (duplex discount), paper size (`A4`, `A3`, `Letter`, `Legal`), orientation, page range, finishing (`None`, `Staple`, `Spiral`), optional name, phone, and notes.
+Mobile data mode (4G or 5G future relay):
+* Phone to relay: `HTTPS` (TLS 1.3) with signed upload URLs.
+* Temporary files: object storage (Cloudflare R2 or S3) with 24 hour auto delete.
+* Relay to shop PC: outbound `WSS` (Secure WebSocket) with no router port forwarding.
+
+## System Load and Scale (1,000+ Users per Day)
+
+* 1,000 jobs across a 12 hour day is ~83 jobs/hour (~1.4 jobs/minute). Even a 10x rush is ~14 jobs/minute (~0.25 req/sec).
+* At ~2 MB average file size, daily transfer is ~2 GB/day. Automatic 24 hour cleanup keeps active storage around 2 to 4 GB.
+* **Single shop:** SQLite in WAL mode handles 1,000+ jobs/day with sub millisecond writes (100,000+ rows/year easily).
+* **Multi shop relay:** One small server (2 vCPU, 2 GB RAM) with PostgreSQL and R2/S3 storage handles 10,000+ jobs/day.
 
 ## Setup and Run
 
@@ -30,8 +44,4 @@ Start the server:
 python3 server.py
 ```
 
-Open `http://localhost:8095/` on the shop laptop to view and download your unique QR code. Phones on the same Wi-Fi network can scan the QR code to open `http://<LAN_IP>:8095/scan?shop=<SHOP_ID>`.
-
-## Notes
-
-SQLite with WAL mode is sufficient for a single shop running offline on a local machine. A cloud relay and database would only be needed later to accept uploads over 4G or 5G from outside the shop Wi-Fi.
+Open `http://localhost:8095/` on the shop laptop. Phones on the same Wi-Fi network scan the QR code to open `http://<LAN_IP>:8095/scan?shop=<SHOP_ID>`.

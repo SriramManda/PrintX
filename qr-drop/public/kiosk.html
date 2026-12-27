@@ -87,8 +87,8 @@
           <strong id="stat-queued">0</strong>
         </div>
         <div class="stat">
-          <span>READY / PRINTING</span>
-          <strong id="stat-active">0</strong>
+          <span>COLLECTED ₹</span>
+          <strong id="stat-collected">₹0.00</strong>
         </div>
         <div class="stat">
           <span>TOTAL XEROX ₹</span>
@@ -116,10 +116,49 @@
     </div>
   </div>
 
+  <!-- Final Confirmation & Payment Popup Before Printing -->
+  <div id="approve-modal" class="modal-backdrop" onclick="if(event.target===this) closeApproveModal()">
+    <div class="modal-box" style="width:min(480px,94vw); height:auto;">
+      <div class="modal-head">
+        <strong>Final Confirmation Before Printing</strong>
+        <button class="btn danger" type="button" onclick="closeApproveModal()">Cancel</button>
+      </div>
+      <div style="padding:20px; display:flex; flex-direction:column; gap:12px;">
+        <div style="display:flex; justify-content:space-between; align-items:center;">
+          <span class="token" id="ap-token">#PX-101</span>
+          <strong style="font-size:22px;" id="ap-total">₹0.00</strong>
+        </div>
+        <div>
+          <div style="font-size:15px; font-weight:700;" id="ap-file">file.pdf</div>
+          <div class="job-meta" id="ap-customer">Customer</div>
+        </div>
+        <div class="spec-row" id="ap-specs"></div>
+        <div class="row-2">
+          <div class="field" style="margin:0;">
+            <label for="ap-method">Payment Method</label>
+            <select id="ap-method">
+              <option value="UPI">UPI (Paid)</option>
+              <option value="CASH">Cash (Paid)</option>
+              <option value="PENDING">Pending (Pay Later)</option>
+            </select>
+          </div>
+          <div class="field" style="margin:0;">
+            <label for="ap-amount">Amount Paid (₹)</label>
+            <input type="number" id="ap-amount" min="0" step="0.5" value="0">
+          </div>
+        </div>
+        <div class="sub" style="margin:0;">Approving sends this job to the FIFO printer queue and records the exact payment inside SQLite simultaneously.</div>
+        <button class="btn primary full" type="button" onclick="confirmApprovePrint()">Approve and Print Now</button>
+      </div>
+    </div>
+  </div>
+
   <script>
     let info = null;
     let qrMode = "wifi";
     let knownJobIds = null;
+    let currentJobs = [];
+    let approvingJobId = null;
     let alertsEnabled = true;
     let audioCtx = null;
     let bannerTimer = null;
@@ -166,6 +205,49 @@
       if ("Notification" in window && Notification.permission === "granted") {
         new Notification("PrintX — New Print Job", { body: summary, icon: "/icon.png" });
       }
+      if (job.status === "queued" && !approvingJobId) {
+        openApproveModal(job.id);
+      }
+    }
+
+    function openApproveModal(id) {
+      const j = currentJobs.find(item => item.id === id);
+      if (!j) return;
+      approvingJobId = id;
+      document.getElementById("ap-token").textContent = `#${j.token}`;
+      document.getElementById("ap-total").textContent = money(j.cost);
+      document.getElementById("ap-file").textContent = j.filename;
+      document.getElementById("ap-customer").textContent =
+        `${j.customer_name}${j.customer_phone ? " · " + j.customer_phone : ""}`;
+      document.getElementById("ap-specs").innerHTML = `
+        <span class="spec">${j.pages} pg (${escapeHtml(j.page_range)})</span>
+        <span class="spec">${j.copies} ${j.copies === 1 ? "copy" : "copies"}</span>
+        <span class="spec">${j.mode === "COLOR" ? "Color" : "Black and White"}</span>
+        <span class="spec">${j.sides === "TWO_SIDED" ? "Two sided" : "One sided"}</span>
+        <span class="spec">${escapeHtml(j.paper_size)}</span>
+        ${j.binding !== "NONE" ? `<span class="spec">${escapeHtml(j.binding)}</span>` : ""}
+      `;
+      document.getElementById("ap-method").value = j.payment_method && j.payment_method !== "NONE" ? j.payment_method : "UPI";
+      document.getElementById("ap-amount").value = Number(j.amount_paid > 0 ? j.amount_paid : j.cost).toFixed(2);
+      document.getElementById("approve-modal").classList.add("show");
+    }
+
+    function closeApproveModal() {
+      approvingJobId = null;
+      document.getElementById("approve-modal").classList.remove("show");
+    }
+
+    async function confirmApprovePrint() {
+      if (!approvingJobId) return;
+      const payment_method = document.getElementById("ap-method").value;
+      const amount_paid = parseFloat(document.getElementById("ap-amount").value) || 0;
+      await fetch(`/api/jobs/${approvingJobId}/approve`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ payment_method, amount_paid })
+      });
+      closeApproveModal();
+      loadJobs();
     }
 
     function updateQR() {
@@ -233,6 +315,7 @@
       const res = await fetch("/api/jobs");
       const data = await res.json();
       const jobs = data.jobs || [];
+      currentJobs = jobs;
 
       if (knownJobIds !== null) {
         const fresh = jobs.filter(j => !knownJobIds.has(j.id));
@@ -241,11 +324,11 @@
       knownJobIds = new Set(jobs.map(j => j.id));
 
       const queued = jobs.filter(j => j.status === "queued").length;
-      const active = jobs.filter(j => j.status === "printing" || j.status === "ready").length;
+      const collected = jobs.reduce((a, b) => a + (b.payment_status === "paid" ? Number(b.amount_paid || 0) : 0), 0);
       const total = jobs.reduce((a, b) => a + Number(b.cost || 0), 0);
 
       document.getElementById("stat-queued").textContent = queued;
-      document.getElementById("stat-active").textContent = active;
+      document.getElementById("stat-collected").textContent = money(collected);
       document.getElementById("stat-revenue").textContent = money(total);
 
       const list = document.getElementById("job-list");
@@ -260,6 +343,7 @@
             <div>
               <span class="token">#${escapeHtml(j.token)}</span>
               <span class="status-badge status-${escapeHtml(j.status)}">${escapeHtml(j.status)}</span>
+              <span class="status-badge ${j.payment_status === 'paid' ? 'status-ready' : 'status-queued'}">${j.payment_status === 'paid' ? 'PAID ' + escapeHtml(j.payment_method) + ' ' + money(j.amount_paid) : 'PAYMENT PENDING'}</span>
               <div class="job-title">${escapeHtml(j.filename)}</div>
               <div class="job-meta">${escapeHtml(j.customer_name)}${j.customer_phone ? " · " + escapeHtml(j.customer_phone) : ""} · ${escapeHtml(j.created_at)}</div>
             </div>
@@ -280,7 +364,7 @@
           ${j.notes ? `<div class="job-meta">Note: ${escapeHtml(j.notes)}</div>` : ""}
           <div class="job-actions">
             <div class="btn-row">
-              <button class="btn primary" onclick="setStatus('${j.id}', 'printing')">Print Now</button>
+              <button class="btn primary" onclick="openApproveModal('${j.id}')">Review and Print</button>
               <button class="btn green" onclick="setStatus('${j.id}', 'ready')">Mark Ready</button>
               <button class="btn" onclick="setStatus('${j.id}', 'paid')">Mark Paid</button>
             </div>
