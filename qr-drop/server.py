@@ -458,6 +458,23 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def is_local_owner(self):
+        """Allow admin actions only from the owner laptop directly (never via Cloudflare/proxy or LAN)."""
+        client_ip = self.client_address[0]
+        if client_ip not in ("127.0.0.1", "::1"):
+            return False
+        for hdr in ("CF-Connecting-IP", "CF-Ray", "X-Forwarded-For", "True-Client-IP"):
+            if self.headers.get(hdr):
+                return False
+        host = (self.headers.get("Host") or "").lower()
+        return host.startswith("localhost") or host.startswith("127.0.0.1")
+
+    def require_owner(self):
+        if self.is_local_owner():
+            return True
+        self.send_json(403, {"error": "Admin access is restricted to the shop owner laptop (localhost only)."})
+        return False
+
     def do_HEAD(self):
         self.send_response(200)
         self.end_headers()
@@ -468,6 +485,8 @@ class Handler(BaseHTTPRequestHandler):
         qs = urllib.parse.parse_qs(parsed.query)
 
         if path in ("/", "/kiosk", "/kiosk.html"):
+            if not self.is_local_owner():
+                return self.send_json(403, {"error": "Shop kiosk dashboard is restricted to the owner laptop. Customers please scan the QR code to open /scan."})
             return self.send_file_bytes(os.path.join(PUBLIC_DIR, "kiosk.html"), "text/html; charset=utf-8")
         if path in ("/scan", "/scan/", "/scan.html"):
             return self.send_file_bytes(os.path.join(PUBLIC_DIR, "scan.html"), "text/html; charset=utf-8")
@@ -478,8 +497,23 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/api/info":
             s = get_settings()
-            lan_ip = get_lan_ip()
             sid = s.get("shop_id") or ""
+            if not self.is_local_owner():
+                # Public-safe subset for customer phones (no db_path, printers, LAN IP, or relay config)
+                return self.send_json(200, {
+                    "shop_id": sid,
+                    "shop_name": s["shop_name"],
+                    "settings": {
+                        "bw_price": s["bw_price"],
+                        "color_price": s["color_price"],
+                        "duplex_discount_percent": s["duplex_discount_percent"],
+                        "a3_multiplier": s["a3_multiplier"],
+                        "staple_fee": s["staple_fee"],
+                        "spiral_fee": s["spiral_fee"],
+                        "currency": s["currency"]
+                    }
+                })
+            lan_ip = get_lan_ip()
             relay_base = (s.get("public_relay_url") or "").strip().rstrip("/")
             relay_scan = f"{relay_base}/scan?shop={urllib.parse.quote(sid)}" if relay_base else ""
             return self.send_json(200, {
@@ -498,6 +532,8 @@ class Handler(BaseHTTPRequestHandler):
             })
 
         if path in ("/api/qr", "/api/qr/download"):
+            if not self.require_owner():
+                return
             s = get_settings()
             sid = s.get("shop_id") or ""
             default_url = f"http://{get_lan_ip()}:{PORT}/scan?shop={urllib.parse.quote(sid)}"
@@ -530,13 +566,30 @@ class Handler(BaseHTTPRequestHandler):
                 if token:
                     row = conn.execute("SELECT * FROM qr_jobs WHERE token = ?;", (token,)).fetchone()
                     conn.close()
-                    return self.send_json(200 if row else 404, row_to_dict(row) or {"error": "Job not found"})
+                    if not row:
+                        return self.send_json(404, {"error": "Job not found"})
+                    d = row_to_dict(row)
+                    if not self.is_local_owner():
+                        # Strip personal contact info / internal storage names for public token lookup
+                        return self.send_json(200, {
+                            "token": d["token"],
+                            "status": d["status"],
+                            "dispatch_note": d["dispatch_note"],
+                            "cost": d["cost"],
+                            "payment_status": d["payment_status"]
+                        })
+                    return self.send_json(200, d)
+                if not self.require_owner():
+                    conn.close()
+                    return
                 rows = conn.execute("SELECT * FROM qr_jobs ORDER BY token_num DESC;").fetchall()
                 conn.close()
             return self.send_json(200, {"jobs": [row_to_dict(r) for r in rows], "settings": get_settings()})
 
         m = re.match(r"^/api/jobs/([^/]+)/(file|preview)$", path)
         if m:
+            if not self.require_owner():
+                return
             job_id, kind = m.group(1), m.group(2)
             with DB_LOCK:
                 conn = db_connect()
@@ -686,6 +739,8 @@ class Handler(BaseHTTPRequestHandler):
 
         m = re.match(r"^/api/jobs/([^/]+)/approve$", path)
         if m:
+            if not self.require_owner():
+                return
             job_id = m.group(1)
             length = int(self.headers.get("Content-Length", "0") or "0")
             body = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
@@ -731,6 +786,8 @@ class Handler(BaseHTTPRequestHandler):
 
         m = re.match(r"^/api/jobs/([^/]+)/status$", path)
         if m:
+            if not self.require_owner():
+                return
             job_id = m.group(1)
             length = int(self.headers.get("Content-Length", "0") or "0")
             body = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
@@ -763,6 +820,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json(200, {"job": job})
 
         if path == "/api/qr/regenerate":
+            if not self.require_owner():
+                return
             new_id = generate_shop_id()
             with DB_LOCK:
                 conn = db_connect()
@@ -781,6 +840,8 @@ class Handler(BaseHTTPRequestHandler):
             })
 
         if path == "/api/settings":
+            if not self.require_owner():
+                return
             length = int(self.headers.get("Content-Length", "0") or "0")
             body = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
             return self.send_json(200, {"settings": update_settings(body)})
@@ -789,6 +850,8 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def do_DELETE(self):
+        if not self.require_owner():
+            return
         parsed = urllib.parse.urlparse(self.path)
         m = re.match(r"^/api/jobs/([^/]+)$", parsed.path)
         if m:
