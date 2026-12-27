@@ -15,6 +15,7 @@ import os
 import queue
 import re
 import secrets
+import shutil
 import socket
 import sqlite3
 import string
@@ -55,7 +56,8 @@ DEFAULT_SETTINGS = {
     "spiral_fee": 40.0,
     "currency": "₹",
     "auto_print": False,
-    "selected_printer": ""
+    "selected_printer": "",
+    "public_relay_url": ""
 }
 
 
@@ -179,8 +181,14 @@ def update_settings(patch):
     with DB_LOCK:
         conn = db_connect()
         for k in ("shop_name", "bw_price", "color_price", "duplex_discount_percent",
-                  "a3_multiplier", "staple_fee", "spiral_fee", "auto_print", "selected_printer"):
+                  "a3_multiplier", "staple_fee", "spiral_fee", "auto_print",
+                  "selected_printer", "public_relay_url"):
             if k in patch:
+                val = patch[k]
+                if k == "public_relay_url":
+                    val = str(val or "").strip().rstrip("/")
+                    if val and not (val.startswith("https://") or val.startswith("http://")):
+                        val = "https://" + val
                 conn.execute(
                     "INSERT INTO qr_settings (key, value) VALUES (?, ?) "
                     "ON CONFLICT(key) DO UPDATE SET value = excluded.value;",
@@ -450,6 +458,10 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def do_HEAD(self):
+        self.send_response(200)
+        self.end_headers()
+
     def do_GET(self):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
@@ -468,6 +480,8 @@ class Handler(BaseHTTPRequestHandler):
             s = get_settings()
             lan_ip = get_lan_ip()
             sid = s.get("shop_id") or ""
+            relay_base = (s.get("public_relay_url") or "").strip().rstrip("/")
+            relay_scan = f"{relay_base}/scan?shop={urllib.parse.quote(sid)}" if relay_base else ""
             return self.send_json(200, {
                 "shop_id": sid,
                 "shop_name": s["shop_name"],
@@ -475,6 +489,8 @@ class Handler(BaseHTTPRequestHandler):
                 "port": PORT,
                 "scan_url": f"http://{lan_ip}:{PORT}/scan?shop={urllib.parse.quote(sid)}",
                 "local_scan_url": f"http://localhost:{PORT}/scan?shop={urllib.parse.quote(sid)}",
+                "relay_scan_url": relay_scan,
+                "cloudflared_available": bool(shutil.which("cloudflared")),
                 "settings": s,
                 "printers": list_printers(),
                 "storage": "SQLite",
@@ -804,11 +820,15 @@ if __name__ == "__main__":
     threading.Thread(target=fifo_print_worker, daemon=True).start()
     server = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
     lan = get_lan_ip()
-    print(f"PrintX QR Drop (SQLite WAL + FIFO Queue + Final Approval Popup)")
+    s = get_settings()
+    sid = s.get("shop_id", "")
+    print(f"PrintX QR Drop (SQLite WAL + FIFO Queue + Wi-Fi & 4G/5G Relay)")
     print(f"  Database             : {PRINTX_DB}")
+    print(f"  Shop ID              : {sid}")
     print(f"  Shop Kiosk Dashboard : http://localhost:{PORT}/")
-    print(f"  Customer Scan Page   : http://localhost:{PORT}/scan")
-    print(f"  Phone (same Wi-Fi)   : http://{lan}:{PORT}/scan")
+    print(f"  Customer Scan (Wi-Fi): http://{lan}:{PORT}/scan?shop={sid}")
+    if s.get("public_relay_url"):
+        print(f"  Customer Scan (4G/5G): {s['public_relay_url']}/scan?shop={sid}")
     try:
         server.serve_forever()
     except KeyboardInterrupt:

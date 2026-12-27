@@ -35,9 +35,19 @@
       <h2>Scan to Print</h2>
       <p class="sub">Customers scan this QR code on their phone to drop PDFs, DOC/DOCX, or photos directly to this counter.</p>
 
-      <div class="seg" style="margin-bottom:10px;">
-        <button id="mode-wifi" class="active" type="button">Wi-Fi QR (Phone)</button>
-        <button id="mode-local" type="button">Localhost QR</button>
+      <div class="seg" style="grid-template-columns:1fr 1fr 1fr; margin-bottom:10px;">
+        <button id="mode-wifi" class="active" type="button">Wi-Fi</button>
+        <button id="mode-relay" type="button">4G / 5G</button>
+        <button id="mode-local" type="button">Localhost</button>
+      </div>
+
+      <div id="relay-panel" style="display:none; margin-bottom:10px;">
+        <div class="field" style="margin-bottom:6px;">
+          <label for="relay-url-input">Public HTTPS Relay / Tunnel URL (for 4G/5G)</label>
+          <input type="url" id="relay-url-input" placeholder="https://your-tunnel.trycloudflare.com">
+        </div>
+        <button class="btn full" id="btn-save-relay" type="button">Save 4G/5G Relay URL</button>
+        <p class="sub" id="relay-hint" style="margin:6px 0 0;">Run <code>cloudflared tunnel --url http://localhost:8095</code> and paste the HTTPS link above for mobile data scanning.</p>
       </div>
 
       <div class="qr-box">
@@ -252,7 +262,19 @@
 
     function updateQR() {
       if (!info) return;
-      const url = qrMode === "wifi" ? info.scan_url : info.local_scan_url;
+      let url = info.scan_url;
+      if (qrMode === "local") url = info.local_scan_url;
+      else if (qrMode === "relay" && info.relay_scan_url) url = info.relay_scan_url;
+
+      const relayPanel = document.getElementById("relay-panel");
+      relayPanel.style.display = qrMode === "relay" ? "block" : "none";
+      const hint = document.getElementById("relay-hint");
+      if (qrMode === "relay" && !info.relay_scan_url) {
+        hint.textContent = "No relay URL saved yet. Showing Wi-Fi QR until you save a public HTTPS relay URL above.";
+      } else if (qrMode === "relay") {
+        hint.textContent = "4G/5G HTTPS relay active. Customers can scan from mobile data without shop Wi-Fi.";
+      }
+
       document.getElementById("qr-url").textContent = url;
       document.getElementById("shop-id-badge").textContent = info.shop_id || "";
       document.getElementById("qr-img").src = `/api/qr?url=${encodeURIComponent(url)}&t=${Date.now()}`;
@@ -267,6 +289,7 @@
       document.getElementById("rate-color").textContent = money(info.settings.color_price);
       document.getElementById("rate-disc").textContent = `${info.settings.duplex_discount_percent}%`;
       document.getElementById("auto-print-toggle").checked = !!info.settings.auto_print;
+      document.getElementById("relay-url-input").value = info.settings.public_relay_url || "";
 
       const pSelect = document.getElementById("printer-select");
       const pill = document.getElementById("printer-pill");
@@ -402,18 +425,27 @@
       document.getElementById("btn-enable-alerts").textContent = "Alerts Active ✓";
     });
 
-    document.getElementById("mode-wifi").addEventListener("click", () => {
-      qrMode = "wifi";
-      document.getElementById("mode-wifi").classList.add("active");
-      document.getElementById("mode-local").classList.remove("active");
+    function setQrMode(nextMode) {
+      qrMode = nextMode;
+      document.getElementById("mode-wifi").classList.toggle("active", nextMode === "wifi");
+      document.getElementById("mode-relay").classList.toggle("active", nextMode === "relay");
+      document.getElementById("mode-local").classList.toggle("active", nextMode === "local");
       updateQR();
-    });
+    }
 
-    document.getElementById("mode-local").addEventListener("click", () => {
-      qrMode = "local";
-      document.getElementById("mode-local").classList.add("active");
-      document.getElementById("mode-wifi").classList.remove("active");
-      updateQR();
+    document.getElementById("mode-wifi").addEventListener("click", () => setQrMode("wifi"));
+    document.getElementById("mode-relay").addEventListener("click", () => setQrMode("relay"));
+    document.getElementById("mode-local").addEventListener("click", () => setQrMode("local"));
+
+    document.getElementById("btn-save-relay").addEventListener("click", async () => {
+      const val = document.getElementById("relay-url-input").value.trim();
+      await fetch("/api/settings", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ public_relay_url: val })
+      });
+      await loadInfo();
+      setQrMode("relay");
     });
 
     document.getElementById("btn-copy").addEventListener("click", async () => {
