@@ -8,17 +8,21 @@ Contact: printxmb@gmail.com
 
 ## Platforms and Modules
 
-* **Windows (`src/`, `installer/`, `release/`):** C#, .NET Framework 4.8, Windows Service (`PrintXService`), WinForms UI (`PrintXAdmin`), shared billing and SQLite layer (`PrintXCore`), named pipes IPC, and Inno Setup installer for Windows 10, Windows 11, and Windows 7 SP1.
-* **macOS (`macos/`):** Native SwiftUI app for Apple Silicon (macOS 14+) with CUPS (`lpstat`) monitoring, SQLite3 storage matching `PrintXCore` defaults, full customizable pricing synced with QR Drop, reports, CSV export, and a dashboard shortcut to **QR Drop**.
+* **Desktop App v3.0.0 (`desktop/`):** All in one zero install Electron app for Windows 10/11 and macOS (Apple Silicon). Includes built in QR Drop server and generator (no Python required), 4G/5G cloud relay sync, auto print monitoring, billing, services, reports, CSV export, and pure WASM SQLite storage (`sql.js`).
+* **Windows Legacy (`src/`, `installer/`, `release/`):** C#, .NET Framework 4.8, Windows Service (`PrintXService`), WinForms UI (`PrintXAdmin`), shared billing and SQLite layer (`PrintXCore`), named pipes IPC, and Inno Setup installer for Windows 7 SP1.
+* **macOS Legacy (`macos/`):** Native SwiftUI app for Apple Silicon (macOS 14+) with CUPS (`lpstat`) monitoring and SQLite3 storage.
 * **Android Prototype (`android-prototype/`):** Free offline capable Web / PWA mobile prototype mirroring `PrintXCore` billing defaults with customizable print and finishing rates, live cost preview, quick services, reports, CSV export, and mobile optimized scrolling. Live demo: https://printxwebsite-delta.vercel.app/android/
-* **QR Drop (`qr-drop/`):** Drop to shop QR printing module with unique auto generated Shop ID, downloadable QR PNG, QR regeneration, editable shop name and pricing rates, PDF/DOC/DOCX/image/TXT uploads, automatic page counting for PDF/DOCX/TXT, final approval popup (`UPI`, `Cash`, `Pending`), two way alerts, inline preview, opt-in PIN remote owner access, and SQLite sync into `printx.db`.
+* **QR Drop (`qr-drop/`):** Standalone reference implementation of the QR Drop server module.
 * **Cloud Relay (`relay-server/` & `relay-cloudflare/`):** Multi shop HTTPS relay enabling 4G/5G QR Drop uploads with automatic temporary file deletion after shop acknowledgement. Primary live endpoint on Cloudflare Workers + D1 (free, zero cold start): https://printx-relay.mandasriram072.workers.dev (backup Docker instance on Render: https://printx-relay.onrender.com).
 
 ## Downloads
 
-* Windows bundle (.zip): https://printxwebsite-delta.vercel.app/downloads/PrintX-Windows.zip
-* macOS app (.dmg): https://printxwebsite-delta.vercel.app/downloads/PrintX-macOS.dmg
+* Windows 10/11 Installer (.exe): https://github.com/SriramManda/PrintX/releases/download/v3.0.0/PrintX-Setup-3.0.0.exe
+* Windows 10/11 Portable (.zip): https://github.com/SriramManda/PrintX/releases/download/v3.0.0/PrintX-Windows-3.0.0-x64.zip
+* macOS Apple Silicon (.dmg): https://github.com/SriramManda/PrintX/releases/download/v3.0.0/PrintX-macOS-3.0.0-arm64.dmg
+* Windows 7 SP1 Legacy (.zip): https://printxwebsite-delta.vercel.app/downloads/PrintX-Windows.zip
 * Android Web / PWA prototype: https://printxwebsite-delta.vercel.app/android/
+* All releases and SHA256 checksums: https://github.com/SriramManda/PrintX/releases/tag/v3.0.0
 
 ## Database
 
