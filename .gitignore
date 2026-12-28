@@ -12,3 +12,8 @@ __pycache__/
 # GitHub rejects files over 100 MB, so keep the installers out of the repo.
 release/PrintX-Setup-2.0.0.exe
 prerequisites/NDP48-x86-x64-AllOS-ENU.exe
+
+# Electron desktop build artifacts and dependencies
+desktop/node_modules/
+desktop/dist/
+desktop/release-artifacts/
