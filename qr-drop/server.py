@@ -45,7 +45,7 @@ os.makedirs(DATA_DIR, exist_ok=True)
 os.makedirs(UPLOADS_DIR, exist_ok=True)
 os.makedirs(PUBLIC_DIR, exist_ok=True)
 
-DB_LOCK = threading.Lock()
+DB_LOCK = threading.RLock()
 PRINT_QUEUE = queue.Queue()
 OWNER_SESSIONS = {}  # session_token -> expiry_epoch
 PIN_FAILURES = {}    # ip -> (count, lock_until_epoch)
@@ -335,7 +335,19 @@ def update_settings(patch):
 
 def next_token_num(conn):
     row = conn.execute("SELECT COALESCE(MAX(token_num), 100) + 1 AS nxt FROM qr_jobs;").fetchone()
-    return int(row["nxt"])
+    nxt = int(row["nxt"])
+    # Also scan numeric suffixes of token strings (e.g. PX-102) so token_num and token never collide
+    tok_rows = conn.execute("SELECT token FROM qr_jobs;").fetchall()
+    used_tokens = set()
+    for tr in tok_rows:
+        t = tr["token"] or ""
+        used_tokens.add(t)
+        m = re.match(r"^PX-(\d+)$", t)
+        if m:
+            nxt = max(nxt, int(m.group(1)) + 1)
+    while f"PX-{nxt}" in used_tokens:
+        nxt += 1
+    return nxt
 
 
 def upsert_print_ledger(conn, job, settings):
@@ -525,7 +537,18 @@ def central_relay_worker():
                         token_taken = conn.execute(
                             "SELECT 1 FROM qr_jobs WHERE token = ?;", (req_token,)
                         ).fetchone() if req_token else True
-                        token = req_token if (req_token and not token_taken) else f"PX-{token_num}"
+                        if req_token and not token_taken:
+                            token = req_token
+                            m_tok = re.match(r"^PX-(\d+)$", req_token)
+                            if m_tok:
+                                cand_num = int(m_tok.group(1))
+                                num_taken = conn.execute(
+                                    "SELECT 1 FROM qr_jobs WHERE token_num = ?;", (cand_num,)
+                                ).fetchone()
+                                if not num_taken:
+                                    token_num = cand_num
+                        else:
+                            token = f"PX-{token_num}"
                         job = {
                             "id": rj["id"], "token_num": token_num, "token": token,
                             "filename": rj["filename"], "stored_name": rj["stored_name"],
@@ -912,27 +935,28 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/api/jobs":
             token = qs.get("token", [None])[0]
-            with DB_LOCK:
-                conn = db_connect()
-                if token:
+            if token:
+                with DB_LOCK:
+                    conn = db_connect()
                     row = conn.execute("SELECT * FROM qr_jobs WHERE token = ?;", (token,)).fetchone()
                     conn.close()
-                    if not row:
-                        return self.send_json(404, {"error": "Job not found"})
-                    d = row_to_dict(row)
-                    if not self.is_authorized_owner():
-                        # Strip personal contact info / internal storage names for public token lookup
-                        return self.send_json(200, {
-                            "token": d["token"],
-                            "status": d["status"],
-                            "dispatch_note": d["dispatch_note"],
-                            "cost": d["cost"],
-                            "payment_status": d["payment_status"]
-                        })
-                    return self.send_json(200, d)
-                if not self.require_owner():
-                    conn.close()
-                    return
+                if not row:
+                    return self.send_json(404, {"error": "Job not found"})
+                d = row_to_dict(row)
+                if not self.is_authorized_owner():
+                    # Strip personal contact info / internal storage names for public token lookup
+                    return self.send_json(200, {
+                        "token": d["token"],
+                        "status": d["status"],
+                        "dispatch_note": d["dispatch_note"],
+                        "cost": d["cost"],
+                        "payment_status": d["payment_status"]
+                    })
+                return self.send_json(200, d)
+            if not self.require_owner():
+                return
+            with DB_LOCK:
+                conn = db_connect()
                 rows = conn.execute("SELECT * FROM qr_jobs ORDER BY token_num DESC;").fetchall()
                 conn.close()
             return self.send_json(200, {"jobs": [row_to_dict(r) for r in rows], "settings": safe_settings_for_api(get_settings())})
