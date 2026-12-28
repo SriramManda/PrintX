@@ -9,6 +9,8 @@ Serves:
 """
 
 import cgi
+import hashlib
+import http.cookies
 import json
 import mimetypes
 import os
@@ -45,6 +47,8 @@ os.makedirs(PUBLIC_DIR, exist_ok=True)
 
 DB_LOCK = threading.Lock()
 PRINT_QUEUE = queue.Queue()
+OWNER_SESSIONS = {}  # session_token -> expiry_epoch
+PIN_FAILURES = {}    # ip -> (count, lock_until_epoch)
 ALLOWED_EXTS = (".pdf", ".doc", ".docx", ".png", ".jpg", ".jpeg", ".webp", ".txt")
 FILE_RETENTION_SECONDS = 24 * 60 * 60  # Auto-delete uploaded files after 24 hours
 
@@ -62,7 +66,8 @@ DEFAULT_SETTINGS = {
     "auto_print": False,
     "selected_printer": "",
     "public_relay_url": "",
-    "central_relay_url": ""
+    "central_relay_url": "",
+    "owner_pin_hash": ""
 }
 
 
@@ -185,8 +190,57 @@ def init_db():
 
 
 def safe_settings_for_api(s):
-    """Never expose secret shop_key over HTTP APIs."""
-    return {k: v for k, v in s.items() if k != "shop_key"}
+    """Never expose secret shop_key or owner_pin_hash over HTTP APIs."""
+    out = {k: v for k, v in s.items() if k not in ("shop_key", "owner_pin_hash")}
+    out["remote_owner_enabled"] = bool(s.get("owner_pin_hash"))
+    return out
+
+
+def hash_pin(raw_pin: str) -> str:
+    return hashlib.sha256(f"printx-owner::{raw_pin}".encode("utf-8")).hexdigest()
+
+
+OWNER_LOGIN_HTML = """<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>PrintX Owner Login</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body style="display:flex;align-items:center;justify-content:center;min-height:100dvh;padding:20px;">
+  <div class="card" style="width:min(380px,100%);">
+    <h2>PrintX Owner Access</h2>
+    <p class="sub">Enter your shop owner PIN to access the kiosk remotely.</p>
+    <div id="err" class="error-msg"></div>
+    <form id="f">
+      <div class="field">
+        <label for="pin">Owner PIN</label>
+        <input type="password" id="pin" placeholder="Enter PIN" autocomplete="current-password" required>
+      </div>
+      <button class="btn primary full" type="submit">Unlock Dashboard</button>
+    </form>
+  </div>
+  <script>
+    f.onsubmit = async (e) => {
+      e.preventDefault();
+      err.style.display = "none";
+      const res = await fetch("/api/owner/login", {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({ pin: pin.value })
+      });
+      const d = await res.json();
+      if (!res.ok) {
+        err.textContent = d.error || "Invalid PIN";
+        err.style.display = "block";
+        return;
+      }
+      location.href = "/";
+    };
+  </script>
+</body>
+</html>"""
 
 
 def get_settings():
@@ -635,10 +689,33 @@ class Handler(BaseHTTPRequestHandler):
         host = (self.headers.get("Host") or "").lower()
         return host.startswith("localhost") or host.startswith("127.0.0.1")
 
-    def require_owner(self):
-        if self.is_local_owner():
+    def has_valid_owner_session(self):
+        if not get_settings().get("owner_pin_hash"):
+            return False
+        cookie_hdr = self.headers.get("Cookie", "")
+        if not cookie_hdr:
+            return False
+        c = http.cookies.SimpleCookie()
+        try:
+            c.load(cookie_hdr)
+        except Exception:
+            return False
+        if "px_owner" not in c:
+            return False
+        tok = c["px_owner"].value
+        exp = OWNER_SESSIONS.get(tok, 0)
+        if exp > time.time():
             return True
-        self.send_json(403, {"error": "Admin access is restricted to the shop owner laptop (localhost only)."})
+        OWNER_SESSIONS.pop(tok, None)
+        return False
+
+    def is_authorized_owner(self):
+        return self.is_local_owner() or self.has_valid_owner_session()
+
+    def require_owner(self):
+        if self.is_authorized_owner():
+            return True
+        self.send_json(403, {"error": "Admin access is restricted to the shop owner (localhost or valid owner PIN session)."})
         return False
 
     def do_HEAD(self):
@@ -650,8 +727,32 @@ class Handler(BaseHTTPRequestHandler):
         path = parsed.path
         qs = urllib.parse.parse_qs(parsed.query)
 
+        if path == "/owner":
+            if self.is_authorized_owner():
+                self.send_response(302)
+                self.send_header("Location", "/")
+                self.end_headers()
+                return
+            if not get_settings().get("owner_pin_hash"):
+                return self.send_json(403, {"error": "Remote owner access is disabled. Enable it by setting an Owner PIN on the shop laptop."})
+            body = OWNER_LOGIN_HTML.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+
         if path in ("/", "/kiosk", "/kiosk.html"):
-            if not self.is_local_owner():
+            if not self.is_authorized_owner():
+                if get_settings().get("owner_pin_hash"):
+                    body = OWNER_LOGIN_HTML.encode("utf-8")
+                    self.send_response(401)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
                 return self.send_json(403, {"error": "Shop kiosk dashboard is restricted to the owner laptop. Customers please scan the QR code to open /scan."})
             return self.send_file_bytes(os.path.join(PUBLIC_DIR, "kiosk.html"), "text/html; charset=utf-8")
         if path in ("/scan", "/scan/", "/scan.html"):
@@ -672,7 +773,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/info":
             s = get_settings()
             sid = s.get("shop_id") or ""
-            if not self.is_local_owner():
+            if not self.is_authorized_owner():
                 # Public-safe subset for customer phones (no db_path, printers, LAN IP, or relay config)
                 return self.send_json(200, {
                     "shop_id": sid,
@@ -750,7 +851,7 @@ class Handler(BaseHTTPRequestHandler):
                     if not row:
                         return self.send_json(404, {"error": "Job not found"})
                     d = row_to_dict(row)
-                    if not self.is_local_owner():
+                    if not self.is_authorized_owner():
                         # Strip personal contact info / internal storage names for public token lookup
                         return self.send_json(200, {
                             "token": d["token"],
@@ -790,6 +891,86 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
+
+        if path == "/api/owner/login":
+            ip = self.headers.get("CF-Connecting-IP") or self.client_address[0]
+            fails, lock_until = PIN_FAILURES.get(ip, (0, 0))
+            if lock_until > time.time():
+                return self.send_json(429, {"error": "Too many wrong PIN attempts. Wait 60 seconds and try again."})
+            saved_hash = get_settings().get("owner_pin_hash") or ""
+            if not saved_hash:
+                return self.send_json(403, {"error": "Remote owner PIN is not configured yet."})
+            length = int(self.headers.get("Content-Length", "0") or "0")
+            body = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
+            raw_pin = str(body.get("pin", "")).strip()
+            if hash_pin(raw_pin) != saved_hash:
+                fails += 1
+                if fails >= 5:
+                    PIN_FAILURES[ip] = (0, time.time() + 60)
+                else:
+                    PIN_FAILURES[ip] = (fails, 0)
+                return self.send_json(401, {"error": "Incorrect PIN."})
+            PIN_FAILURES.pop(ip, None)
+            tok = secrets.token_urlsafe(32)
+            OWNER_SESSIONS[tok] = time.time() + 24 * 3600
+            payload = json.dumps({"ok": True}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(payload)))
+            self.send_header("Set-Cookie", f"px_owner={tok}; Path=/; HttpOnly; SameSite=Strict; Max-Age=86400")
+            self.end_headers()
+            self.wfile.write(payload)
+            return
+
+        if path == "/api/owner/logout":
+            cookie_hdr = self.headers.get("Cookie", "")
+            if cookie_hdr:
+                c = http.cookies.SimpleCookie()
+                try:
+                    c.load(cookie_hdr)
+                    if "px_owner" in c:
+                        OWNER_SESSIONS.pop(c["px_owner"].value, None)
+                except Exception:
+                    pass
+            payload = json.dumps({"ok": True}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(payload)))
+            self.send_header("Set-Cookie", "px_owner=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0")
+            self.end_headers()
+            self.wfile.write(payload)
+            return
+
+        if path == "/api/owner/pin":
+            # Only the physical shop laptop (localhost) can set, rotate, or disable the Remote Owner PIN
+            if not self.is_local_owner():
+                return self.send_json(403, {"error": "Only the shop laptop (localhost) can change the Owner PIN."})
+            length = int(self.headers.get("Content-Length", "0") or "0")
+            body = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
+            new_pin = str(body.get("pin", "")).strip()
+            with DB_LOCK:
+                conn = db_connect()
+                if not new_pin:
+                    conn.execute(
+                        "INSERT INTO qr_settings (key, value) VALUES ('owner_pin_hash', '\"\"') "
+                        "ON CONFLICT(key) DO UPDATE SET value = excluded.value;"
+                    )
+                    OWNER_SESSIONS.clear()
+                    msg = "Remote owner access disabled"
+                elif len(new_pin) < 4 or len(new_pin) > 24:
+                    conn.close()
+                    return self.send_json(400, {"error": "PIN must be 4 to 24 characters."})
+                else:
+                    conn.execute(
+                        "INSERT INTO qr_settings (key, value) VALUES ('owner_pin_hash', ?) "
+                        "ON CONFLICT(key) DO UPDATE SET value = excluded.value;",
+                        (json.dumps(hash_pin(new_pin)),)
+                    )
+                    OWNER_SESSIONS.clear()
+                    msg = "Remote owner PIN saved (open /owner via your HTTPS URL)"
+                conn.commit()
+                conn.close()
+            return self.send_json(200, {"ok": True, "message": msg, "remote_owner_enabled": bool(new_pin)})
 
         if path == "/api/upload":
             ctype = self.headers.get("Content-Type", "")

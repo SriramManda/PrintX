@@ -80,6 +80,21 @@
         Rates: B&amp;W <strong id="rate-bw">₹2.00</strong>/pg · Color <strong id="rate-color">₹10.00</strong>/pg<br>
         Duplex (2+ pg): <strong id="rate-disc">10%</strong> off
       </p>
+
+      <div style="border-top:1px solid var(--border); margin-top:14px; padding-top:12px;">
+        <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:6px; font-size:12px;">
+          <span style="color:var(--muted); font-weight:600;">Remote Owner PIN</span>
+          <strong id="remote-pin-state" style="color:var(--muted);">Off (Localhost only)</strong>
+        </div>
+        <div style="display:grid; grid-template-columns:1fr auto; gap:6px;">
+          <input type="password" id="owner-pin-input" placeholder="Set PIN (4+ chars)" style="padding:8px 10px; font-size:12px; border-radius:8px; border:1px solid var(--border); background:var(--surface-2); color:var(--text);">
+          <button class="btn" id="btn-save-pin" type="button">Save PIN</button>
+        </div>
+        <div style="display:flex; gap:6px; margin-top:6px;">
+          <button class="btn" id="btn-disable-pin" type="button" style="flex:1;">Disable Remote</button>
+          <button class="btn" id="btn-owner-logout" type="button" style="flex:1;">Log Out</button>
+        </div>
+      </div>
     </aside>
 
     <!-- RIGHT: Incoming Job Queue -->
@@ -307,6 +322,14 @@
       document.getElementById("rate-disc").textContent = `${info.settings.duplex_discount_percent}%`;
       document.getElementById("auto-print-toggle").checked = !!info.settings.auto_print;
       document.getElementById("relay-url-input").value = info.settings.public_relay_url || "";
+      const rState = document.getElementById("remote-pin-state");
+      if (info.settings.remote_owner_enabled) {
+        rState.textContent = "Enabled (/owner)";
+        rState.style.color = "#4ade80";
+      } else {
+        rState.textContent = "Off (Localhost only)";
+        rState.style.color = "var(--muted)";
+      }
 
       const pSelect = document.getElementById("printer-select");
       const pill = document.getElementById("printer-pill");
@@ -502,6 +525,35 @@
 
     document.getElementById("ap-method").addEventListener("change", syncApproveAmount);
     document.getElementById("btn-refresh").addEventListener("click", loadJobs);
+
+    document.getElementById("btn-save-pin").addEventListener("click", async () => {
+      const pin = document.getElementById("owner-pin-input").value.trim();
+      const res = await fetch("/api/owner/pin", {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({ pin })
+      });
+      const d = await res.json();
+      alert(d.message || d.error || "Done");
+      document.getElementById("owner-pin-input").value = "";
+      loadInfo();
+    });
+
+    document.getElementById("btn-disable-pin").addEventListener("click", async () => {
+      const res = await fetch("/api/owner/pin", {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({ pin: "" })
+      });
+      const d = await res.json();
+      alert(d.message || d.error || "Disabled");
+      loadInfo();
+    });
+
+    document.getElementById("btn-owner-logout").addEventListener("click", async () => {
+      await fetch("/api/owner/logout", { method: "POST" });
+      location.href = "/owner";
+    });
 
     loadInfo();
     loadJobs();
