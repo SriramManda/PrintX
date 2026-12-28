@@ -259,7 +259,16 @@ SCAN_HTML = """<!DOCTYPE html>
     fetch("/api/shop/public?shop=" + encodeURIComponent(shopId)).then(r=>r.json()).then(d=>{
       if(d.error){ const e=document.getElementById("err"); e.textContent=d.error; e.style.display="block"; document.getElementById("sbtn").disabled=true; return; }
       document.getElementById("shop-name").textContent = d.shop_name;
-      cfg = d.settings; calc();
+      cfg = d.settings;
+      const a3o = document.querySelector('#paper option[value="A3"]') || Array.from(paper.options).find(o=>o.text==="A3");
+      if(a3o) a3o.textContent = `A3 (${cfg.a3_multiplier ?? 2}× rate)`;
+      const sto = binding.querySelector('option[value="STAPLE"]');
+      if(sto) sto.textContent = `Staple (+₹${Number(cfg.staple_fee ?? 5).toFixed(2)})`;
+      const spo = binding.querySelector('option[value="SPIRAL"]');
+      if(spo) spo.textContent = `Spiral (+₹${Number(cfg.spiral_fee ?? 40).toFixed(2)})`;
+      const h = document.getElementById("hint");
+      if(h) h.textContent = `B&W ₹${cfg.bw_price}/pg · Color ₹${cfg.color_price}/pg · Duplex ${cfg.duplex_discount_percent}% off`;
+      calc();
     });
     function rPages(tp, str){
       const s=(str||"").trim().toLowerCase(); if(!s||s==="all") return tp;

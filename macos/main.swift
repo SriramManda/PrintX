@@ -43,6 +43,10 @@ struct AppSettings {
     var colorPricePerPage: Double = 10.0
     var currency: String = "INR"
     var shopName: String = "PrintX"
+    var duplexDiscountPercent: Double = 10.0
+    var a3Multiplier: Double = 2.0
+    var stapleFee: Double = 5.0
+    var spiralFee: Double = 40.0
 
     var currencySymbol: String {
         switch currency.uppercased() {
@@ -174,18 +178,38 @@ final class PrintXDatabase {
 
     func getSettings() -> AppSettings {
         queue.sync {
+            var res = AppSettings()
             var stmt: OpaquePointer?
-            defer { sqlite3_finalize(stmt) }
             let sql = "SELECT bw_price_per_page, color_price_per_page, currency, shop_name FROM settings WHERE id = 1;"
             if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, sqlite3_step(stmt) == SQLITE_ROW {
-                return AppSettings(
+                res = AppSettings(
                     bwPricePerPage: sqlite3_column_double(stmt, 0),
                     colorPricePerPage: sqlite3_column_double(stmt, 1),
                     currency: colText(stmt, 2),
                     shopName: colText(stmt, 3)
                 )
             }
-            return AppSettings()
+            sqlite3_finalize(stmt)
+
+            // Load extended QR Drop pricing rules from qr_settings if present
+            var qStmt: OpaquePointer?
+            if sqlite3_prepare_v2(db, "SELECT key, value FROM qr_settings WHERE key IN ('duplex_discount_percent', 'a3_multiplier', 'staple_fee', 'spiral_fee');", -1, &qStmt, nil) == SQLITE_OK {
+                while sqlite3_step(qStmt) == SQLITE_ROW {
+                    let k = colText(qStmt, 0)
+                    let raw = colText(qStmt, 1).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if let v = Double(raw) {
+                        switch k {
+                        case "duplex_discount_percent": res.duplexDiscountPercent = max(0, min(90, v))
+                        case "a3_multiplier": res.a3Multiplier = max(1, min(10, v))
+                        case "staple_fee": res.stapleFee = max(0, min(500, v))
+                        case "spiral_fee": res.spiralFee = max(0, min(2000, v))
+                        default: break
+                        }
+                    }
+                }
+            }
+            sqlite3_finalize(qStmt)
+            return res
         }
     }
 
@@ -208,6 +232,27 @@ final class PrintXDatabase {
                 sqlite3_bind_text(stmt, 3, s.currency, -1, Self.SQLITE_TRANSIENT)
                 sqlite3_bind_text(stmt, 4, s.shopName, -1, Self.SQLITE_TRANSIENT)
                 sqlite3_step(stmt)
+            }
+            // Keep QR Drop qr_settings synced with macOS Shop Name and all pricing fields
+            sqlite3_exec(db, "CREATE TABLE IF NOT EXISTS qr_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);", nil, nil, nil)
+            let nameJson = (try? String(data: JSONEncoder().encode(s.shopName), encoding: .utf8)) ?? "\"PrintX\""
+            let syncedPairs: [(String, String)] = [
+                ("shop_name", nameJson),
+                ("bw_price", String(format: "%.2f", max(0, s.bwPricePerPage))),
+                ("color_price", String(format: "%.2f", max(0, s.colorPricePerPage))),
+                ("duplex_discount_percent", String(Int(round(max(0, min(90, s.duplexDiscountPercent)))))),
+                ("a3_multiplier", String(format: "%.2f", max(1, min(10, s.a3Multiplier)))),
+                ("staple_fee", String(format: "%.2f", max(0, min(500, s.stapleFee)))),
+                ("spiral_fee", String(format: "%.2f", max(0, min(2000, s.spiralFee))))
+            ]
+            for (k, v) in syncedPairs {
+                var qStmt: OpaquePointer?
+                if sqlite3_prepare_v2(db, "INSERT INTO qr_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value;", -1, &qStmt, nil) == SQLITE_OK {
+                    sqlite3_bind_text(qStmt, 1, k, -1, Self.SQLITE_TRANSIENT)
+                    sqlite3_bind_text(qStmt, 2, v, -1, Self.SQLITE_TRANSIENT)
+                    sqlite3_step(qStmt)
+                }
+                sqlite3_finalize(qStmt)
             }
         }
     }
@@ -480,10 +525,8 @@ final class AppStore: ObservableObject {
     @Published var printers: [String] = []
     @Published var monitoringActive: Bool = true
     @Published var lastScanStatus: String = "Monitoring CUPS spooler..."
-    @Published var qrDropStatus: String = "Starting QR Drop..."
 
     private var timer: Timer?
-    private var qrServerProcess: Process?
 
     private static let isoFormatter: DateFormatter = {
         let f = DateFormatter()
@@ -509,70 +552,10 @@ final class AppStore: ObservableObject {
         reloadAll()
         scanCUPS()
         startTimer()
-        ensureQRDropRunning()
     }
 
     deinit {
         timer?.invalidate()
-        stopQRDrop()
-    }
-
-    func ensureQRDropRunning() {
-        DispatchQueue.global(qos: .utility).async { [weak self] in
-            guard let self = self else { return }
-            if self.isQRDropHealthy() {
-                DispatchQueue.main.async { self.qrDropStatus = "QR Drop active (localhost:8095)" }
-                return
-            }
-            guard let resURL = Bundle.main.resourceURL else { return }
-            let scriptURL = resURL.appendingPathComponent("qr-drop/server.py")
-            guard FileManager.default.fileExists(atPath: scriptURL.path) else {
-                DispatchQueue.main.async { self.qrDropStatus = "QR Drop script not bundled" }
-                return
-            }
-            let proc = Process()
-            proc.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
-            proc.arguments = [scriptURL.path]
-            proc.currentDirectoryURL = scriptURL.deletingLastPathComponent()
-            proc.standardOutput = Pipe()
-            proc.standardError = Pipe()
-            do {
-                try proc.run()
-                self.qrServerProcess = proc
-                Thread.sleep(forTimeInterval: 1.0)
-                let ok = self.isQRDropHealthy()
-                DispatchQueue.main.async {
-                    self.qrDropStatus = ok ? "QR Drop active (localhost:8095)" : "QR Drop starting..."
-                }
-            } catch {
-                DispatchQueue.main.async {
-                    self.qrDropStatus = "Could not start QR Drop"
-                }
-            }
-        }
-    }
-
-    func stopQRDrop() {
-        if let proc = qrServerProcess, proc.isRunning {
-            proc.terminate()
-            qrServerProcess = nil
-        }
-    }
-
-    private func isQRDropHealthy() -> Bool {
-        guard let url = URL(string: "http://127.0.0.1:8095/api/health") else { return false }
-        var req = URLRequest(url: url, timeoutInterval: 1.5)
-        req.httpMethod = "GET"
-        let sem = DispatchSemaphore(value: 0)
-        var ok = false
-        URLSession.shared.dataTask(with: req) { _, resp, _ in
-            if let http = resp as? HTTPURLResponse, http.statusCode == 200 {
-                ok = true
-            }
-            sem.signal()
-        }.resume()
-        _ = sem.wait(timeout: .now() + 2.0)
-        return ok
     }
 
     func reloadAll() {
@@ -813,10 +796,6 @@ struct ContentView: View {
                         .font(.system(size: 10))
                         .foregroundColor(.secondary)
                         .lineLimit(2)
-                    Text(store.qrDropStatus)
-                        .font(.system(size: 10))
-                        .foregroundColor(.blue)
-                        .lineLimit(1)
                 }
                 .padding(14)
             }
@@ -1118,7 +1097,7 @@ struct ServicesView: View {
                     }
                 }
                 .frame(width: 240)
-                .onChange(of: selectedServiceId) { _, newId in
+                .onChange(of: selectedServiceId) { newId in
                     if let s = store.catalog.first(where: { $0.id == newId }) {
                         amountText = String(format: "%.2f", s.defaultPrice)
                     }
@@ -1265,6 +1244,10 @@ struct SettingsView: View {
     @State private var shopName = ""
     @State private var bwPrice = ""
     @State private var colorPrice = ""
+    @State private var duplexDisc = ""
+    @State private var a3Mult = ""
+    @State private var stapleFee = ""
+    @State private var spiralFee = ""
     @State private var currency = "INR"
     @State private var savedBanner = false
 
@@ -1272,13 +1255,17 @@ struct SettingsView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
                 Text("Settings").font(.system(size: 28, weight: .black))
-                Text("Configure per-page print rates, shop name, currency, and CUPS monitoring.")
+                Text("Configure shop details, all print & finishing rates, currency, and CUPS monitoring. Changes sync automatically with QR Drop and the cloud relay.")
                     .foregroundColor(.secondary)
 
                 Form {
                     TextField("Shop Name:", text: $shopName)
                     TextField("B&W Price per Page:", text: $bwPrice)
                     TextField("Color Price per Page:", text: $colorPrice)
+                    TextField("Two-Sided Discount (%):", text: $duplexDisc)
+                    TextField("A3 Size Multiplier (x):", text: $a3Mult)
+                    TextField("Staple Fee per Copy:", text: $stapleFee)
+                    TextField("Spiral Binding per Copy:", text: $spiralFee)
                     Picker("Currency:", selection: $currency) {
                         Text("INR (₹)").tag("INR")
                         Text("USD ($)").tag("USD")
@@ -1286,6 +1273,9 @@ struct SettingsView: View {
                         Text("GBP (£)").tag("GBP")
                     }
                     Toggle("Enable automatic CUPS polling (every 5s)", isOn: $store.monitoringActive)
+                    Text("All 7 shop & pricing values above are synced with QR Drop (Wi-Fi and 4G/5G cloud relay).")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
                 }
                 .padding(20)
                 .background(Color(NSColor.controlBackgroundColor))
@@ -1298,7 +1288,11 @@ struct SettingsView: View {
                             bwPricePerPage: max(0, Double(bwPrice) ?? store.settings.bwPricePerPage),
                             colorPricePerPage: max(0, Double(colorPrice) ?? store.settings.colorPricePerPage),
                             currency: currency,
-                            shopName: shopName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "PrintX" : shopName
+                            shopName: shopName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "PrintX" : shopName,
+                            duplexDiscountPercent: max(0, min(90, Double(duplexDisc) ?? store.settings.duplexDiscountPercent)),
+                            a3Multiplier: max(1, min(10, Double(a3Mult) ?? store.settings.a3Multiplier)),
+                            stapleFee: max(0, min(500, Double(stapleFee) ?? store.settings.stapleFee)),
+                            spiralFee: max(0, min(2000, Double(spiralFee) ?? store.settings.spiralFee))
                         )
                         store.saveSettings(updated)
                         savedBanner = true
@@ -1310,7 +1304,7 @@ struct SettingsView: View {
                     .tint(Color(red: 0, green: 0.4, blue: 1))
 
                     if savedBanner {
-                        Text("Saved!")
+                        Text("Saved & synced with QR Drop!")
                             .font(.system(size: 13, weight: .semibold))
                             .foregroundColor(.green)
                     }
@@ -1323,6 +1317,10 @@ struct SettingsView: View {
             shopName = store.settings.shopName
             bwPrice = String(format: "%.2f", store.settings.bwPricePerPage)
             colorPrice = String(format: "%.2f", store.settings.colorPricePerPage)
+            duplexDisc = String(format: "%.0f", store.settings.duplexDiscountPercent)
+            a3Mult = String(format: "%.1f", store.settings.a3Multiplier)
+            stapleFee = String(format: "%.2f", store.settings.stapleFee)
+            spiralFee = String(format: "%.2f", store.settings.spiralFee)
             currency = store.settings.currency
         }
     }
@@ -1331,14 +1329,8 @@ struct SettingsView: View {
 // MARK: - App Entry
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
-    var onTerminate: (() -> Void)?
-
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         true
-    }
-
-    func applicationWillTerminate(_ notification: Notification) {
-        onTerminate?()
     }
 }
 
@@ -1351,12 +1343,6 @@ struct PrintXApp: App {
         WindowGroup("PrintX") {
             ContentView()
                 .environmentObject(store)
-                .onAppear {
-                    let currentStore = store
-                    appDelegate.onTerminate = {
-                        currentStore.stopQRDrop()
-                    }
-                }
         }
         .defaultSize(width: 1080, height: 700)
     }

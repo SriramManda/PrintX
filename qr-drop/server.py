@@ -262,14 +262,47 @@ def get_settings():
 
 
 def update_settings(patch):
+    def clamp_float(val, fallback, lo, hi):
+        try:
+            num = float(val)
+            if num != num:  # NaN check
+                return fallback
+            return round(max(lo, min(hi, num)), 2)
+        except Exception:
+            return fallback
+
+    cur = get_settings()
     with DB_LOCK:
         conn = db_connect()
+        numeric_rules = {
+            "bw_price": (0.0, 1000.0),
+            "color_price": (0.0, 5000.0),
+            "duplex_discount_percent": (0.0, 90.0),
+            "a3_multiplier": (1.0, 10.0),
+            "staple_fee": (0.0, 500.0),
+            "spiral_fee": (0.0, 2000.0),
+        }
+        updated_shared = {}
         for k in ("shop_name", "bw_price", "color_price", "duplex_discount_percent",
                   "a3_multiplier", "staple_fee", "spiral_fee", "auto_print",
                   "selected_printer", "public_relay_url", "central_relay_url"):
             if k in patch:
                 val = patch[k]
-                if k in ("public_relay_url", "central_relay_url"):
+                if k == "shop_name":
+                    val = str(val or "").strip()[:60] or "PrintX Counter"
+                    updated_shared["shop_name"] = val
+                elif k in numeric_rules:
+                    lo, hi = numeric_rules[k]
+                    val = clamp_float(val, float(cur.get(k, DEFAULT_SETTINGS[k])), lo, hi)
+                    if k == "duplex_discount_percent":
+                        val = int(round(val))
+                    if k in ("bw_price", "color_price"):
+                        updated_shared[k] = val
+                elif k == "auto_print":
+                    val = bool(val)
+                elif k == "selected_printer":
+                    val = str(val or "").strip()[:120]
+                elif k in ("public_relay_url", "central_relay_url"):
                     val = str(val or "").strip().rstrip("/")
                     if val and not (val.startswith("https://") or val.startswith("http://")):
                         val = "https://" + val
@@ -278,6 +311,23 @@ def update_settings(patch):
                     "ON CONFLICT(key) DO UPDATE SET value = excluded.value;",
                     (k, json.dumps(val))
                 )
+        # Keep macOS PrintX app settings table synced with QR Drop shared rates
+        if updated_shared:
+            has_settings = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='settings';"
+            ).fetchone()
+            if has_settings:
+                row = conn.execute(
+                    "SELECT bw_price_per_page, color_price_per_page, currency, shop_name FROM settings WHERE id = 1;"
+                ).fetchone()
+                if row:
+                    bw_v = updated_shared.get("bw_price", row["bw_price_per_page"])
+                    col_v = updated_shared.get("color_price", row["color_price_per_page"])
+                    name_v = updated_shared.get("shop_name", row["shop_name"])
+                    conn.execute(
+                        "UPDATE settings SET bw_price_per_page = ?, color_price_per_page = ?, shop_name = ? WHERE id = 1;",
+                        (bw_v, col_v, name_v)
+                    )
         conn.commit()
         conn.close()
     return get_settings()

@@ -141,7 +141,7 @@
   <script>
     const params = new URLSearchParams(window.location.search);
     let shopId = params.get("shop") || "";
-    let settings = { bw_price: 2, color_price: 10, duplex_discount_percent: 10, a3_multiplier: 2 };
+    let settings = { bw_price: 2, color_price: 10, duplex_discount_percent: 10, a3_multiplier: 2, staple_fee: 5, spiral_fee: 40 };
     let mode = "BW";
     let sides = "ONE_SIDED";
     let activeToken = null;
@@ -196,9 +196,9 @@
       if (sides === "TWO_SIDED" && billablePages >= 2) {
         total *= (1 - settings.duplex_discount_percent / 100);
       }
-      // Finishing fees apply per copy
-      if (binding === "STAPLE") total += 5 * copies;
-      if (binding === "SPIRAL") total += 40 * copies;
+      // Finishing fees apply per copy (from shop settings)
+      if (binding === "STAPLE") total += Number(settings.staple_fee ?? 5) * copies;
+      if (binding === "SPIRAL") total += Number(settings.spiral_fee ?? 40) * copies;
       document.getElementById("total-price").textContent = `₹${total.toFixed(2)}`;
     }
 
@@ -207,6 +207,12 @@
       if (!shopId) shopId = d.shop_id || "";
       if (shopId) document.getElementById("shop-pill").textContent = shopId;
       settings = d.settings;
+      const a3Opt = document.querySelector('#paper-size option[value="A3"]');
+      if (a3Opt) a3Opt.textContent = `A3 (${settings.a3_multiplier ?? 2}× rate)`;
+      const stOpt = document.querySelector('#binding option[value="STAPLE"]');
+      if (stOpt) stOpt.textContent = `Staple (+₹${Number(settings.staple_fee ?? 5).toFixed(2)})`;
+      const spOpt = document.querySelector('#binding option[value="SPIRAL"]');
+      if (spOpt) spOpt.textContent = `Spiral Binding (+₹${Number(settings.spiral_fee ?? 40).toFixed(2)})`;
       document.getElementById("price-hint").textContent =
         `B&W ₹${settings.bw_price}/pg · Color ₹${settings.color_price}/pg · Duplex ${settings.duplex_discount_percent}% off`;
       updatePrice();

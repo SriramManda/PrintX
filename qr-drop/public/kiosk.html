@@ -76,10 +76,12 @@
           <option value="">Simulated (No printer attached)</option>
         </select>
       </div>
-      <p class="sub" style="margin-bottom:0; margin-top:8px;">
+      <p class="sub" style="margin-bottom:8px; margin-top:8px;" id="rates-summary">
         Rates: B&amp;W <strong id="rate-bw">₹2.00</strong>/pg · Color <strong id="rate-color">₹10.00</strong>/pg<br>
-        Duplex (2+ pg): <strong id="rate-disc">10%</strong> off
+        Duplex (2+ pg): <strong id="rate-disc">10%</strong> off · A3: <strong id="rate-a3">2×</strong><br>
+        Staple: <strong id="rate-staple">₹5.00</strong> · Spiral: <strong id="rate-spiral">₹40.00</strong>
       </p>
+      <button class="btn full" id="btn-edit-pricing" type="button">Edit Shop Name &amp; Prices</button>
 
       <div style="border-top:1px solid var(--border); margin-top:14px; padding-top:12px;">
         <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:6px; font-size:12px;">
@@ -176,6 +178,57 @@
         <div class="sub" style="margin:0;">Approving sends this job to the FIFO printer queue and records the exact payment inside SQLite simultaneously.</div>
         <button class="btn primary full" type="button" onclick="confirmApprovePrint()">Approve and Print Now</button>
       </div>
+    </div>
+  </div>
+
+  <!-- Shop Name & Pricing Modal -->
+  <div id="pricing-modal" class="modal-backdrop" onclick="if(event.target===this) closePricingModal()">
+    <div class="modal-box" style="width:min(500px,94vw); height:auto;">
+      <div class="modal-head">
+        <strong>Shop Name &amp; Pricing Settings</strong>
+        <button class="btn danger" type="button" onclick="closePricingModal()">Close</button>
+      </div>
+      <form id="pricing-form" style="padding:20px; display:flex; flex-direction:column; gap:12px;">
+        <div class="field" style="margin:0;">
+          <label for="set-shop-name">Shop Name (shown to customers when scanning QR)</label>
+          <input type="text" id="set-shop-name" maxlength="60" placeholder="PrintX Counter" required>
+        </div>
+        <div class="row-2">
+          <div class="field" style="margin:0;">
+            <label for="set-bw-price">B&amp;W Price / Page (₹)</label>
+            <input type="number" id="set-bw-price" min="0" max="1000" step="0.25" required>
+          </div>
+          <div class="field" style="margin:0;">
+            <label for="set-color-price">Color Price / Page (₹)</label>
+            <input type="number" id="set-color-price" min="0" max="5000" step="0.5" required>
+          </div>
+        </div>
+        <div class="row-2">
+          <div class="field" style="margin:0;">
+            <label for="set-duplex-disc">Two-Sided Discount (%)</label>
+            <input type="number" id="set-duplex-disc" min="0" max="90" step="1" required>
+          </div>
+          <div class="field" style="margin:0;">
+            <label for="set-a3-mult">A3 Size Multiplier (×)</label>
+            <input type="number" id="set-a3-mult" min="1" max="10" step="0.5" required>
+          </div>
+        </div>
+        <div class="row-2">
+          <div class="field" style="margin:0;">
+            <label for="set-staple-fee">Staple Fee / Copy (₹)</label>
+            <input type="number" id="set-staple-fee" min="0" max="500" step="0.5" required>
+          </div>
+          <div class="field" style="margin:0;">
+            <label for="set-spiral-fee">Spiral Binding / Copy (₹)</label>
+            <input type="number" id="set-spiral-fee" min="0" max="2000" step="1" required>
+          </div>
+        </div>
+        <div class="sub" id="pricing-preview" style="margin:0; padding:10px 12px; border-radius:10px; background:var(--surface-2);">
+          Example: 4 pg B&amp;W Duplex + Staple = ₹12.20
+        </div>
+        <div id="pricing-saved-msg" style="display:none; color:#4ade80; font-size:12px; font-weight:700;"></div>
+        <button class="btn primary full" type="submit">Save Pricing &amp; Sync to QR</button>
+      </form>
     </div>
   </div>
 
@@ -321,6 +374,9 @@
       document.getElementById("rate-bw").textContent = money(info.settings.bw_price);
       document.getElementById("rate-color").textContent = money(info.settings.color_price);
       document.getElementById("rate-disc").textContent = `${info.settings.duplex_discount_percent}%`;
+      document.getElementById("rate-a3").textContent = `${info.settings.a3_multiplier ?? 2}×`;
+      document.getElementById("rate-staple").textContent = money(info.settings.staple_fee ?? 5);
+      document.getElementById("rate-spiral").textContent = money(info.settings.spiral_fee ?? 40);
       document.getElementById("auto-print-toggle").checked = !!info.settings.auto_print;
       document.getElementById("relay-url-input").value = info.settings.central_relay_url || info.settings.public_relay_url || "";
       if (!qrModeInitialized && info.relay_scan_url) {
@@ -531,6 +587,66 @@
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ selected_printer: e.target.value })
       });
+    });
+
+    function updatePricingPreview() {
+      const bw = Math.max(0, parseFloat(document.getElementById("set-bw-price").value) || 0);
+      const disc = Math.min(90, Math.max(0, parseFloat(document.getElementById("set-duplex-disc").value) || 0));
+      const a3 = Math.max(1, parseFloat(document.getElementById("set-a3-mult").value) || 2);
+      const staple = Math.max(0, parseFloat(document.getElementById("set-staple-fee").value) || 0);
+      const sample = (4 * bw * (1 - disc / 100)) + staple;
+      const a3Sample = 2 * bw * a3;
+      document.getElementById("pricing-preview").textContent =
+        `Example: 4 pg B&W Two-Sided + Staple = ${money(sample)} · 2 pg A3 B&W = ${money(a3Sample)}`;
+    }
+
+    function openPricingModal() {
+      if (!info) return;
+      const s = info.settings || {};
+      document.getElementById("set-shop-name").value = info.shop_name || s.shop_name || "PrintX Counter";
+      document.getElementById("set-bw-price").value = Number(s.bw_price ?? 2).toFixed(2);
+      document.getElementById("set-color-price").value = Number(s.color_price ?? 10).toFixed(2);
+      document.getElementById("set-duplex-disc").value = Number(s.duplex_discount_percent ?? 10);
+      document.getElementById("set-a3-mult").value = Number(s.a3_multiplier ?? 2);
+      document.getElementById("set-staple-fee").value = Number(s.staple_fee ?? 5).toFixed(2);
+      document.getElementById("set-spiral-fee").value = Number(s.spiral_fee ?? 40).toFixed(2);
+      document.getElementById("pricing-saved-msg").style.display = "none";
+      updatePricingPreview();
+      document.getElementById("pricing-modal").classList.add("show");
+    }
+
+    function closePricingModal() {
+      document.getElementById("pricing-modal").classList.remove("show");
+    }
+
+    document.getElementById("btn-edit-pricing").addEventListener("click", openPricingModal);
+    ["set-bw-price", "set-color-price", "set-duplex-disc", "set-a3-mult", "set-staple-fee", "set-spiral-fee"].forEach(id => {
+      document.getElementById(id).addEventListener("input", updatePricingPreview);
+    });
+
+    document.getElementById("pricing-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const payload = {
+        shop_name: document.getElementById("set-shop-name").value.trim(),
+        bw_price: parseFloat(document.getElementById("set-bw-price").value),
+        color_price: parseFloat(document.getElementById("set-color-price").value),
+        duplex_discount_percent: parseInt(document.getElementById("set-duplex-disc").value, 10),
+        a3_multiplier: parseFloat(document.getElementById("set-a3-mult").value),
+        staple_fee: parseFloat(document.getElementById("set-staple-fee").value),
+        spiral_fee: parseFloat(document.getElementById("set-spiral-fee").value)
+      };
+      const res = await fetch("/api/settings", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload)
+      });
+      if (res.ok) {
+        await loadInfo();
+        const msg = document.getElementById("pricing-saved-msg");
+        msg.textContent = "Saved! QR Drop customers and the macOS app now use these updated rates.";
+        msg.style.display = "block";
+        setTimeout(() => closePricingModal(), 1200);
+      }
     });
 
     document.getElementById("ap-method").addEventListener("change", syncApproveAmount);
