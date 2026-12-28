@@ -49,6 +49,8 @@ DB_LOCK = threading.RLock()
 PRINT_QUEUE = queue.Queue()
 OWNER_SESSIONS = {}  # session_token -> expiry_epoch
 PIN_FAILURES = {}    # ip -> (count, lock_until_epoch)
+# In-memory only: resets automatically every time PrintX restarts so owner grants access once per run
+PRINTER_SESSION = {"granted": False, "printer": "", "granted_at": ""}
 ALLOWED_EXTS = (".pdf", ".doc", ".docx", ".png", ".jpg", ".jpeg", ".webp", ".txt")
 FILE_RETENTION_SECONDS = 24 * 60 * 60  # Auto-delete uploaded files after 24 hours
 
@@ -563,6 +565,7 @@ def central_relay_worker():
                                     token_num = cand_num
                         else:
                             token = f"PX-{token_num}"
+                        auto_go = bool(settings.get("auto_print") and PRINTER_SESSION.get("granted"))
                         job = {
                             "id": rj["id"], "token_num": token_num, "token": token,
                             "filename": rj["filename"], "stored_name": rj["stored_name"],
@@ -575,8 +578,12 @@ def central_relay_worker():
                             "customer_phone": rj["customer_phone"], "notes": rj["notes"],
                             "shop_id": shop_id, "cost": rj["cost"], "amount_paid": 0.0,
                             "payment_status": "pending", "payment_method": "NONE",
-                            "approved_at": "", "status": "queued",
-                            "dispatch_note": "Received via PrintX Relay — waiting for approval",
+                            "approved_at": "",
+                            "status": "printing" if auto_go else "queued",
+                            "dispatch_note": (
+                                "Auto-print (session access granted) — queued for FIFO printer dispatch"
+                                if auto_go else "Received via PrintX Relay — waiting for approval"
+                            ),
                             "created_at": rj["created_at"]
                         }
                         conn.execute("""
@@ -598,6 +605,8 @@ def central_relay_worker():
                         upsert_print_ledger(conn, job, settings)
                         conn.commit()
                         conn.close()
+                        if auto_go:
+                            PRINT_QUEUE.put(job["id"])
 
                 push_status_to_central_relay(job)
         except Exception:
@@ -952,6 +961,7 @@ class Handler(BaseHTTPRequestHandler):
                 "relay_scan_url": relay_scan,
                 "cloudflared_available": bool(shutil.which("cloudflared")),
                 "settings": safe_settings_for_api(s),
+                "printer_session": dict(PRINTER_SESSION),
                 "printers": list_printers(),
                 "storage": "SQLite",
                 "db_path": PRINTX_DB
@@ -1219,10 +1229,11 @@ class Handler(BaseHTTPRequestHandler):
                     "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                 }
 
-                # Final confirmation popup is respected unless auto_print is explicitly turned on
-                if settings.get("auto_print"):
+                # Auto-print runs only after the owner grants printer access once for this running session
+                auto_go = bool(settings.get("auto_print") and PRINTER_SESSION.get("granted"))
+                if auto_go:
                     job["status"] = "printing"
-                    job["dispatch_note"] = "Queued for FIFO printer dispatch"
+                    job["dispatch_note"] = "Auto-print (session access granted) — queued for FIFO printer dispatch"
 
                 conn.execute("""
                     INSERT INTO qr_jobs
@@ -1244,7 +1255,7 @@ class Handler(BaseHTTPRequestHandler):
                 conn.commit()
                 conn.close()
 
-            if settings.get("auto_print"):
+            if auto_go:
                 PRINT_QUEUE.put(job_id)
 
             job["auto_detected_pages"] = was_auto
@@ -1263,6 +1274,10 @@ class Handler(BaseHTTPRequestHandler):
                 payment_method = "PENDING"
             payment_status = "pending" if payment_method == "PENDING" else "paid"
             settings = get_settings()
+            if body.get("grant_session"):
+                PRINTER_SESSION["granted"] = True
+                PRINTER_SESSION["printer"] = settings.get("selected_printer") or ""
+                PRINTER_SESSION["granted_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             with DB_LOCK:
                 conn = db_connect()
@@ -1360,6 +1375,27 @@ class Handler(BaseHTTPRequestHandler):
                 "shop_id": new_id,
                 "scan_url": f"http://{lan_ip}:{PORT}/scan?shop={urllib.parse.quote(new_id)}",
                 "local_scan_url": f"http://localhost:{PORT}/scan?shop={urllib.parse.quote(new_id)}"
+            })
+
+        if path == "/api/printer/session":
+            if not self.require_owner():
+                return
+            length = int(self.headers.get("Content-Length", "0") or "0")
+            body = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
+            granted = bool(body.get("granted", False))
+            if "printer" in body:
+                update_settings({"selected_printer": body["printer"]})
+            s_now = get_settings()
+            PRINTER_SESSION["granted"] = granted
+            PRINTER_SESSION["printer"] = (s_now.get("selected_printer") or "") if granted else ""
+            PRINTER_SESSION["granted_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S") if granted else ""
+            if "auto_print" in body:
+                update_settings({"auto_print": bool(body["auto_print"]) and granted})
+            elif not granted:
+                update_settings({"auto_print": False})
+            return self.send_json(200, {
+                "printer_session": dict(PRINTER_SESSION),
+                "settings": safe_settings_for_api(get_settings())
             })
 
         if path == "/api/settings":

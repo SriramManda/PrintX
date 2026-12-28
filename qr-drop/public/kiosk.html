@@ -66,8 +66,17 @@
       </div>
       <button class="btn full" id="btn-regen-qr" type="button">Generate New Unique QR ID</button>
 
+      <div style="border:1px solid var(--border); background:var(--surface-2); border-radius:10px; padding:10px 11px; margin-bottom:10px;">
+        <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:6px; font-size:12px;">
+          <span style="color:var(--muted); font-weight:600;">Printer Access (This Session)</span>
+          <strong id="printer-access-badge" style="color:#fbbf24;">Locked</strong>
+        </div>
+        <div style="font-size:11px; color:var(--muted); margin-bottom:8px;">Grant once while PrintX is running. Resets automatically when PrintX closes.</div>
+        <button class="btn full" id="btn-printer-access" type="button">Grant Printer Access Once</button>
+      </div>
+
       <div class="toggle-row">
-        <span>Auto-Print via CUPS</span>
+        <span>Auto-Print (Wi-Fi &amp; 4G/5G)</span>
         <input type="checkbox" id="auto-print-toggle">
       </div>
       <div class="field" style="margin-top:12px;">
@@ -175,8 +184,30 @@
             <input type="number" id="ap-amount" min="0" step="0.5" value="0">
           </div>
         </div>
+        <label style="display:flex; align-items:center; gap:8px; font-size:12px; color:var(--muted); cursor:pointer;">
+          <input type="checkbox" id="ap-grant-session">
+          <span>Grant printer access for this session (don't ask again while running)</span>
+        </label>
         <div class="sub" style="margin:0;">Approving sends this job to the FIFO printer queue and records the exact payment inside SQLite simultaneously.</div>
         <button class="btn primary full" type="button" onclick="confirmApprovePrint()">Approve and Print Now</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- One-Time Session Printer Permission Modal -->
+  <div id="perm-modal" class="modal-backdrop" onclick="if(event.target===this) closePermModal()">
+    <div class="modal-box" style="width:min(440px,94vw); height:auto;">
+      <div class="modal-head">
+        <strong>Allow Printer Access (This Session)</strong>
+        <button class="btn danger" type="button" onclick="closePermModal()">Cancel</button>
+      </div>
+      <div style="padding:20px; display:flex; flex-direction:column; gap:12px;">
+        <div class="sub" style="margin:0;">Allow PrintX to send jobs to <strong id="perm-printer-name">Default Printer</strong> while the application stays running. You only need to grant this once per session — it resets automatically when PrintX closes.</div>
+        <label style="display:flex; align-items:center; gap:8px; font-size:13px; cursor:pointer;">
+          <input type="checkbox" id="perm-auto-print">
+          <span>Also enable Auto-Print for incoming Wi-Fi and 4G/5G jobs</span>
+        </label>
+        <button class="btn primary full" type="button" onclick="confirmGrantPrinter()">Allow for This Session</button>
       </div>
     </div>
   </div>
@@ -336,12 +367,15 @@
       if (!approvingJobId) return;
       const payment_method = document.getElementById("ap-method").value;
       const amount_paid = parseFloat(document.getElementById("ap-amount").value) || 0;
+      const grant_session = document.getElementById("ap-grant-session").checked;
       await fetch(`/api/jobs/${approvingJobId}/approve`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ payment_method, amount_paid })
+        body: JSON.stringify({ payment_method, amount_paid, grant_session })
       });
+      document.getElementById("ap-grant-session").checked = false;
       closeApproveModal();
+      loadInfo();
       loadJobs();
     }
 
@@ -377,7 +411,18 @@
       document.getElementById("rate-a3").textContent = `${info.settings.a3_multiplier ?? 2}×`;
       document.getElementById("rate-staple").textContent = money(info.settings.staple_fee ?? 5);
       document.getElementById("rate-spiral").textContent = money(info.settings.spiral_fee ?? 40);
-      document.getElementById("auto-print-toggle").checked = !!info.settings.auto_print;
+      document.getElementById("auto-print-toggle").checked = !!(info.settings.auto_print && info.printer_session && info.printer_session.granted);
+      const paBadge = document.getElementById("printer-access-badge");
+      const paBtn = document.getElementById("btn-printer-access");
+      if (info.printer_session && info.printer_session.granted) {
+        paBadge.textContent = "Granted (Active)";
+        paBadge.style.color = "#4ade80";
+        paBtn.textContent = "Revoke Printer Access";
+      } else {
+        paBadge.textContent = "Locked";
+        paBadge.style.color = "#fbbf24";
+        paBtn.textContent = "Grant Printer Access Once";
+      }
       document.getElementById("relay-url-input").value = info.settings.central_relay_url || info.settings.public_relay_url || "";
       if (!qrModeInitialized && info.relay_scan_url) {
         qrModeInitialized = true;
@@ -573,7 +618,50 @@
       updateQR();
     });
 
+    function openPermModal(enableAuto = false) {
+      const sel = document.getElementById("printer-select").value;
+      document.getElementById("perm-printer-name").textContent = sel || "Simulated / Default Printer";
+      document.getElementById("perm-auto-print").checked = enableAuto;
+      document.getElementById("perm-modal").classList.add("show");
+    }
+
+    function closePermModal() {
+      document.getElementById("perm-modal").classList.remove("show");
+      if (!(info && info.printer_session && info.printer_session.granted)) {
+        document.getElementById("auto-print-toggle").checked = false;
+      }
+    }
+
+    async function confirmGrantPrinter() {
+      const printer = document.getElementById("printer-select").value;
+      const auto_print = document.getElementById("perm-auto-print").checked;
+      await fetch("/api/printer/session", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ granted: true, printer, auto_print })
+      });
+      document.getElementById("perm-modal").classList.remove("show");
+      loadInfo();
+    }
+
+    document.getElementById("btn-printer-access").addEventListener("click", async () => {
+      if (info && info.printer_session && info.printer_session.granted) {
+        await fetch("/api/printer/session", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ granted: false })
+        });
+        loadInfo();
+      } else {
+        openPermModal(false);
+      }
+    });
+
     document.getElementById("auto-print-toggle").addEventListener("change", async (e) => {
+      if (e.target.checked && !(info && info.printer_session && info.printer_session.granted)) {
+        openPermModal(true);
+        return;
+      }
       await fetch("/api/settings", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
