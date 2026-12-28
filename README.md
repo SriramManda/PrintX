@@ -12,7 +12,7 @@ Contact: printxmb@gmail.com
 * **macOS (`macos/`):** Native SwiftUI app for Apple Silicon (macOS 14+) with CUPS (`lpstat`) monitoring, SQLite3 storage matching `PrintXCore` defaults, full customizable pricing synced with QR Drop, reports, CSV export, and a dashboard shortcut to **QR Drop**.
 * **Android Prototype (`android-prototype/`):** Free offline capable Web / PWA mobile prototype mirroring `PrintXCore` billing defaults with customizable print and finishing rates, live cost preview, quick services, reports, CSV export, and mobile optimized scrolling. Live demo: https://printxwebsite-delta.vercel.app/android/
 * **QR Drop (`qr-drop/`):** Drop to shop QR printing module with unique auto generated Shop ID, downloadable QR PNG, QR regeneration, editable shop name and pricing rates, PDF/DOC/DOCX/image/TXT uploads, automatic page counting for PDF/DOCX/TXT, final approval popup (`UPI`, `Cash`, `Pending`), two way alerts, inline preview, opt-in PIN remote owner access, and SQLite sync into `printx.db`.
-* **Cloud Relay (`relay-server/`):** Multi shop HTTPS relay (Docker ready) enabling 4G/5G QR Drop uploads with automatic temporary file deletion after shop acknowledgement. Live instance: https://printx-relay.onrender.com
+* **Cloud Relay (`relay-server/` & `relay-cloudflare/`):** Multi shop HTTPS relay enabling 4G/5G QR Drop uploads with automatic temporary file deletion after shop acknowledgement. Includes a Docker server (live on Render: https://printx-relay.onrender.com) and a zero cold start Cloudflare Workers + D1 port.
 
 ## Downloads
 

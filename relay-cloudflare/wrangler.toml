@@ -1,0 +1,14 @@
+name = "printx-relay"
+main = "src/index.js"
+compatibility_date = "2025-10-01"
+
+# Free D1 SQLite binding (replace database_id after running: npx wrangler d1 create printx-relay)
+[[d1_databases]]
+binding = "DB"
+database_name = "printx-relay"
+database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
+
+# Optional free R2 bucket for 25 MB uploads (uncomment after creating bucket)
+# [[r2_buckets]]
+# binding = "BUCKET"
+# bucket_name = "printx-relay-uploads"
