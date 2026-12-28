@@ -54,16 +54,21 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.event.inputs.release_tag != '' && github.event.inputs.release_tag || github.ref_name }}
+          REPO: ${{ github.repository }}
         run: |
-          $files = Get-ChildItem -Path "dist" -Include "*.exe","*.zip" -File | Select-Object -ExpandProperty FullName
-          gh release view $TAG 2>$null | Out-Null
+          $files = @(Get-ChildItem -Path "dist" -File | Where-Object { $_.Extension -in ".exe", ".zip" } | ForEach-Object { $_.FullName })
+          if ($files.Count -eq 0) { throw "No .exe or .zip installers found in dist/" }
+          Write-Output "Uploading to $REPO release $TAG :"
+          $files | ForEach-Object { Write-Output "  $_" }
+          gh release view $TAG --repo $REPO 2>$null | Out-Null
           if ($LASTEXITCODE -ne 0) {
-            gh release create $TAG --title "PrintX Desktop $TAG" --notes "Automated release build for $TAG."
+            gh release create $TAG --repo $REPO --title "PrintX Desktop $TAG" --notes "Automated release build for $TAG."
           }
-          gh release upload $TAG $files --clobber
+          gh release upload $TAG $files --repo $REPO --clobber
+          if ($LASTEXITCODE -ne 0) { throw "gh release upload failed with exit code $LASTEXITCODE" }
           foreach ($f in $files) {
             $h = (Get-FileHash -Path $f -Algorithm SHA256).Hash.ToLower()
-            Write-Output "$h  $(Split-Path $f -Leaf)"
+            Write-Output "SHA256: $h  $(Split-Path $f -Leaf)"
           }
 
   build-macos:
