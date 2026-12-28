@@ -1,0 +1,288 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0" />
+  <title>PrintX — Send to Print</title>
+  <link rel="icon" type="image/png" href="/icon.png" />
+  <link rel="stylesheet" href="/scan.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <img src="/icon.png" alt="PrintX" />
+      <div>
+        <h1 id="shop-name">PrintX Counter</h1>
+        <span>Scan · Upload · Print</span>
+      </div>
+    </div>
+    <span class="shop-badge" id="shop-id-pill">QR DROP</span>
+  </header>
+
+  <main class="wrap">
+    <section class="card" id="upload-card">
+      <h2>Send Document to Print</h2>
+      <p class="sub">Upload a PDF, DOC, DOCX, image, or TXT file. Pick your settings and receive a pickup token instantly.</p>
+
+      <div id="error-box" class="error-box"></div>
+
+      <form id="upload-form">
+        <label class="dropzone" id="dropzone">
+          <input type="file" id="file-input" accept=".pdf,.doc,.docx,.png,.jpg,.jpeg,.webp,.txt" required />
+          <div class="dz-icon">↑</div>
+          <strong id="file-label">Tap to choose file</strong>
+          <span id="file-sub">PDF, DOC, DOCX, JPG, PNG, WEBP, TXT · Max 25 MB</span>
+        </label>
+
+        <div class="grid-2">
+          <div class="field">
+            <label for="copies">Copies</label>
+            <input type="number" id="copies" min="1" max="200" value="1" required />
+          </div>
+          <div class="field">
+            <label for="manual-pages">Pages (auto for PDF/DOCX)</label>
+            <input type="number" id="manual-pages" min="1" max="999" value="1" />
+          </div>
+        </div>
+
+        <div class="grid-2">
+          <div class="field">
+            <label>Color Mode</label>
+            <div class="seg" id="mode-seg">
+              <button type="button" class="active" data-val="BW">B&amp;W</button>
+              <button type="button" data-val="COLOR">Color</button>
+            </div>
+          </div>
+          <div class="field">
+            <label>Sides</label>
+            <div class="seg" id="sides-seg">
+              <button type="button" class="active" data-val="ONE_SIDED">Single</button>
+              <button type="button" data-val="TWO_SIDED">Duplex</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="grid-2">
+          <div class="field">
+            <label for="paper-size">Paper Size</label>
+            <select id="paper-size">
+              <option value="A4">A4</option>
+              <option value="A3">A3</option>
+              <option value="Letter">Letter</option>
+              <option value="Legal">Legal</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="orientation">Orientation</label>
+            <select id="orientation">
+              <option value="PORTRAIT">Portrait</option>
+              <option value="LANDSCAPE">Landscape</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="grid-2">
+          <div class="field">
+            <label for="page-range">Page Range</label>
+            <input type="text" id="page-range" value="all" placeholder="all or e.g. 1-3,5" />
+          </div>
+          <div class="field">
+            <label for="binding">Finishing</label>
+            <select id="binding">
+              <option value="NONE">None</option>
+              <option value="STAPLE">Staple</option>
+              <option value="SPIRAL">Spiral Binding</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="grid-2">
+          <div class="field">
+            <label for="customer-name">Your Name</label>
+            <input type="text" id="customer-name" placeholder="Optional" />
+          </div>
+          <div class="field">
+            <label for="customer-phone">Phone</label>
+            <input type="tel" id="customer-phone" placeholder="Optional" />
+          </div>
+        </div>
+
+        <div class="field">
+          <label for="notes">Notes for Counter</label>
+          <input type="text" id="notes" placeholder="Optional instructions" />
+        </div>
+
+        <div class="price-bar">
+          <div>
+            <span>Estimated Total</span>
+            <small id="price-hint">B&amp;W ₹2.00/pg · Color ₹10.00/pg</small>
+          </div>
+          <strong id="total-price">₹2.00</strong>
+        </div>
+
+        <button type="submit" class="btn-primary" id="submit-btn">Send to Counter</button>
+      </form>
+    </section>
+
+    <section class="card token-card" id="token-card" style="display:none;">
+      <span class="shop-badge green">UPLOADED</span>
+      <h2>Your Pickup Token</h2>
+      <div class="token-display" id="token-value">PX-101</div>
+      <p class="sub" id="token-meta">Show this token at the counter.</p>
+      <div class="status-pill" id="live-status">Waiting for shop owner approval...</div>
+      <button type="button" class="btn-secondary" id="new-upload-btn">Upload Another File</button>
+    </section>
+  </main>
+
+  <script>
+    const params = new URLSearchParams(window.location.search);
+    const shopId = params.get('shop') || '';
+    const symbols = { INR: '₹', USD: '$', EUR: '€', GBP: '£' };
+    let settings = {
+      bw_price: 2, color_price: 10, duplex_discount_percent: 10,
+      a3_multiplier: 2, staple_fee: 5, spiral_fee: 40, currency: 'INR'
+    };
+    let mode = 'BW';
+    let sides = 'ONE_SIDED';
+    let pollTimer = null;
+
+    const $ = (id) => document.getElementById(id);
+    const sym = () => symbols[settings.currency] || '₹';
+
+    function updateEstimate() {
+      const copies = Math.max(1, parseInt($('copies').value, 10) || 1);
+      const pages = Math.max(1, parseInt($('manual-pages').value, 10) || 1);
+      let per = mode === 'COLOR' ? Number(settings.color_price) : Number(settings.bw_price);
+      if ($('paper-size').value === 'A3') per *= Number(settings.a3_multiplier || 2);
+      if (sides === 'TWO_SIDED') per *= Math.max(0, 1 - Number(settings.duplex_discount_percent || 0) / 100);
+      let total = pages * copies * per;
+      const b = $('binding').value;
+      if (b === 'STAPLE') total += Number(settings.staple_fee || 0) * copies;
+      if (b === 'SPIRAL') total += Number(settings.spiral_fee || 0) * copies;
+      $('total-price').textContent = `${sym()}${total.toFixed(2)}`;
+      $('price-hint').textContent = `B&W ${sym()}${Number(settings.bw_price).toFixed(2)}/pg · Color ${sym()}${Number(settings.color_price).toFixed(2)}/pg`;
+    }
+
+    async function loadShopInfo() {
+      try {
+        const res = await fetch('/api/info');
+        const data = await res.json();
+        if (data.shop_name) $('shop-name').textContent = data.shop_name;
+        if (data.shop_id) $('shop-id-pill').textContent = data.shop_id;
+        if (data.settings) settings = { ...settings, ...data.settings };
+        const bindSel = $('binding');
+        bindSel.options[1].textContent = `Staple (+${sym()}${Number(settings.staple_fee).toFixed(0)})`;
+        bindSel.options[2].textContent = `Spiral Binding (+${sym()}${Number(settings.spiral_fee).toFixed(0)})`;
+        updateEstimate();
+      } catch {}
+    }
+
+    function wireSeg(id, setter) {
+      $(id).querySelectorAll('button').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          $(id).querySelectorAll('button').forEach((b) => b.classList.remove('active'));
+          btn.classList.add('active');
+          setter(btn.dataset.val);
+          updateEstimate();
+        });
+      });
+    }
+
+    wireSeg('mode-seg', (v) => { mode = v; });
+    wireSeg('sides-seg', (v) => { sides = v; });
+    ['copies', 'manual-pages', 'paper-size', 'binding'].forEach((id) => $(id).addEventListener('input', updateEstimate));
+
+    $('file-input').addEventListener('change', (e) => {
+      const f = e.target.files[0];
+      if (!f) return;
+      $('file-label').textContent = f.name;
+      $('file-sub').textContent = `${(f.size / (1024 * 1024)).toFixed(2)} MB · Ready to upload`;
+      $('dropzone').classList.add('selected');
+    });
+
+    function showError(msg) {
+      const box = $('error-box');
+      box.textContent = msg;
+      box.style.display = msg ? 'block' : 'none';
+    }
+
+    function pollToken(token) {
+      if (pollTimer) clearInterval(pollTimer);
+      const tick = async () => {
+        try {
+          const res = await fetch(`/api/status?token=${encodeURIComponent(token)}`);
+          if (!res.ok) return;
+          const d = await res.json();
+          const labelMap = {
+            awaiting_approval: 'Waiting for shop owner approval...',
+            queued: 'Approved! In printer queue...',
+            printing: 'Printing your document now...',
+            printed: 'Printed! Please collect at the counter.',
+            ready_manual: 'Received! Counter will print shortly.',
+            cancelled: 'Request declined by counter.'
+          };
+          $('live-status').textContent = labelMap[d.status] || d.dispatch_note || d.status;
+          $('live-status').className = `status-pill ${d.status === 'printed' ? 'done' : d.status === 'cancelled' ? 'err' : ''}`;
+        } catch {}
+      };
+      tick();
+      pollTimer = setInterval(tick, 3000);
+    }
+
+    $('upload-form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      showError('');
+      const file = $('file-input').files[0];
+      if (!file) return showError('Please choose a file first.');
+      const btn = $('submit-btn');
+      btn.disabled = true;
+      btn.textContent = 'Uploading...';
+
+      const fd = new FormData();
+      fd.append('shop_id', shopId);
+      fd.append('file', file);
+      fd.append('copies', $('copies').value);
+      fd.append('manual_pages', $('manual-pages').value);
+      fd.append('mode', mode);
+      fd.append('sides', sides);
+      fd.append('paper_size', $('paper-size').value);
+      fd.append('orientation', $('orientation').value);
+      fd.append('page_range', $('page-range').value || 'all');
+      fd.append('binding', $('binding').value);
+      fd.append('customer_name', $('customer-name').value);
+      fd.append('customer_phone', $('customer-phone').value);
+      fd.append('notes', $('notes').value);
+
+      try {
+        const res = await fetch('/api/upload', { method: 'POST', body: fd });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || 'Upload failed.');
+        const j = data.job;
+        $('token-value').textContent = j.token;
+        $('token-meta').textContent = `${j.filename} · ${j.pages} pg × ${j.copies} · ${j.mode} · Total ${sym()}${Number(j.cost).toFixed(2)}`;
+        $('upload-card').style.display = 'none';
+        $('token-card').style.display = 'block';
+        pollToken(j.token);
+      } catch (err) {
+        showError(err.message);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = 'Send to Counter';
+      }
+    });
+
+    $('new-upload-btn').addEventListener('click', () => {
+      if (pollTimer) clearInterval(pollTimer);
+      $('upload-form').reset();
+      $('file-label').textContent = 'Tap to choose file';
+      $('file-sub').textContent = 'PDF, DOC, DOCX, JPG, PNG, WEBP, TXT · Max 25 MB';
+      $('dropzone').classList.remove('selected');
+      $('token-card').style.display = 'none';
+      $('upload-card').style.display = 'block';
+      updateEstimate();
+    });
+
+    loadShopInfo();
+  </script>
+</body>
+</html>

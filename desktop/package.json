@@ -1,0 +1,95 @@
+{
+  "name": "printx-desktop",
+  "productName": "PrintX",
+  "version": "3.0.0",
+  "description": "All-in-one Print Shop & Cyber Cafe Manager with Built-in QR Drop, Auto Print Tracking, Billing, Services, and Cloud Relay",
+  "author": "Sriram Manda <printxmb@gmail.com>",
+  "license": "MIT",
+  "homepage": "https://printxwebsite-delta.vercel.app/",
+  "main": "src/main/main.js",
+  "scripts": {
+    "start": "electron .",
+    "dev": "electron . --dev",
+    "dist:win": "electron-builder --win nsis portable --x64",
+    "dist:mac": "electron-builder --mac dmg zip",
+    "dist:all": "electron-builder --win nsis portable --x64 --mac dmg zip"
+  },
+  "dependencies": {
+    "adm-zip": "^0.5.16",
+    "qrcode": "^1.5.4",
+    "sql.js": "^1.12.0"
+  },
+  "devDependencies": {
+    "electron": "^33.2.1",
+    "electron-builder": "^25.1.8"
+  },
+  "build": {
+    "appId": "com.printx.desktop",
+    "productName": "PrintX",
+    "copyright": "Copyright © 2026 Sriram Manda",
+    "directories": {
+      "output": "dist",
+      "buildResources": "build"
+    },
+    "files": [
+      "src/**/*",
+      "assets/**/*",
+      "package.json",
+      "node_modules/**/*"
+    ],
+    "asar": true,
+    "asarUnpack": [
+      "node_modules/sql.js/dist/sql-wasm.wasm"
+    ],
+    "win": {
+      "icon": "build/icon.ico",
+      "target": [
+        {
+          "target": "nsis",
+          "arch": ["x64"]
+        },
+        {
+          "target": "zip",
+          "arch": ["x64"]
+        }
+      ],
+      "artifactName": "PrintX-Windows-${version}-${arch}.${ext}"
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "PrintX",
+      "installerIcon": "build/icon.ico",
+      "uninstallerIcon": "build/icon.ico",
+      "installerHeaderIcon": "build/icon.ico",
+      "artifactName": "PrintX-Setup-${version}.${ext}"
+    },
+    "mac": {
+      "icon": "build/icon.png",
+      "category": "public.app-category.business",
+      "target": [
+        {
+          "target": "dmg",
+          "arch": ["arm64", "x64"]
+        },
+        {
+          "target": "zip",
+          "arch": ["arm64", "x64"]
+        }
+      ],
+      "identity": null,
+      "artifactName": "PrintX-macOS-${version}-${arch}.${ext}"
+    },
+    "dmg": {
+      "title": "PrintX ${version}",
+      "contents": [
+        { "x": 140, "y": 200 },
+        { "x": 400, "y": 200, "type": "link", "path": "/Applications" }
+      ],
+      "artifactName": "PrintX-macOS-${version}-${arch}.${ext}"
+    }
+  }
+}

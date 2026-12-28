@@ -1,0 +1,378 @@
+'use strict';
+
+const { app, BrowserWindow, ipcMain, Notification, dialog, shell, clipboard, Menu } = require('electron');
+const path = require('path');
+const fs = require('fs');
+const os = require('os');
+const { PrintXDatabase } = require('./database');
+const { PrintManager } = require('./printer');
+const { QrDropServer } = require('./qrServer');
+const { RelaySyncClient } = require('./relaySync');
+const { calculatePrintCost, csvCell, localDateKey } = require('./billing');
+
+// Single-instance lock so opening PrintX again focuses the existing window
+const gotLock = app.requestSingleInstanceLock();
+if (!gotLock) {
+  app.quit();
+}
+
+let mainWindow = null;
+let db = null;
+let printerManager = null;
+let qrServer = null;
+let relayClient = null;
+let uploadsDir = '';
+
+function sendToRenderer(channel, payload) {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send(channel, payload);
+  }
+}
+
+function showOsNotification(title, body) {
+  try {
+    if (Notification.isSupported()) {
+      const n = new Notification({
+        title,
+        body,
+        icon: path.join(__dirname, '..', '..', 'assets', 'icon.png'),
+      });
+      n.on('click', () => {
+        if (mainWindow) {
+          if (mainWindow.isMinimized()) mainWindow.restore();
+          mainWindow.show();
+          mainWindow.focus();
+        }
+      });
+      n.show();
+    }
+  } catch {
+    // Notifications are best-effort
+  }
+}
+
+async function createWindow() {
+  const iconPath = path.join(
+    __dirname,
+    '..',
+    '..',
+    'build',
+    process.platform === 'win32' ? 'icon.ico' : 'icon.png'
+  );
+
+  mainWindow = new BrowserWindow({
+    width: 1320,
+    height: 860,
+    minWidth: 1020,
+    minHeight: 680,
+    backgroundColor: '#050505',
+    title: 'PrintX — The Ultimate Print Manager',
+    icon: fs.existsSync(iconPath) ? iconPath : undefined,
+    show: false,
+    autoHideMenuBar: true,
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: false,
+    },
+  });
+
+  Menu.setApplicationMenu(null);
+  mainWindow.loadFile(path.join(__dirname, '..', 'renderer', 'index.html'));
+
+  mainWindow.once('ready-to-show', () => {
+    mainWindow.show();
+    if (process.argv.includes('--dev')) {
+      mainWindow.webContents.openDevTools({ mode: 'detach' });
+    }
+  });
+
+  mainWindow.on('closed', () => {
+    mainWindow = null;
+  });
+}
+
+async function bootstrapServices() {
+  const dataDir = path.join(app.getPath('appData'), 'PrintX');
+  uploadsDir = path.join(dataDir, 'uploads');
+  const dbPath = path.join(dataDir, 'printx.db');
+  fs.mkdirSync(dataDir, { recursive: true });
+  fs.mkdirSync(uploadsDir, { recursive: true });
+
+  db = new PrintXDatabase(dbPath);
+  await db.init();
+
+  printerManager = new PrintManager(db, (newJob) => {
+    sendToRenderer('print:detected', newJob);
+    showOsNotification('New Print Detected', `${newJob.document_name} (${newJob.pages} pg) — ${newJob.printer_name}`);
+  });
+  printerManager.startMonitoring(5000);
+  printerManager.listPrinters().catch(() => {});
+
+  const handleIncomingQrJob = (job) => {
+    sendToRenderer('qr:new-job', job);
+    showOsNotification(
+      `New QR Job ${job.token}`,
+      `${job.customer_name} uploaded ${job.filename} (${job.pages} pg × ${job.copies})`
+    );
+  };
+
+  qrServer = new QrDropServer({
+    db,
+    uploadsDir,
+    onNewJob: handleIncomingQrJob,
+  });
+  await qrServer.start();
+
+  relayClient = new RelaySyncClient({
+    db,
+    uploadsDir,
+    onNewJob: handleIncomingQrJob,
+    onStatusChange: (status) => sendToRenderer('relay:status', status),
+  });
+  relayClient.start(6000);
+}
+
+function registerIpc() {
+  ipcMain.handle('app:info', () => ({
+    version: app.getVersion(),
+    platform: process.platform,
+    hostname: os.hostname(),
+    dbPath: db ? db.dbPath : '',
+    uploadsDir,
+  }));
+
+  ipcMain.handle('dashboard:get', async () => {
+    const summary = db.getDashboardSummary();
+    const printers = await printerManager.listPrinters();
+    return {
+      ...summary,
+      printers,
+      settings: db.getSettings(),
+      qrServer: qrServer.getUrls(),
+      relayStatus: relayClient.getStatus(),
+    };
+  });
+
+  ipcMain.handle('printers:list', () => printerManager.listPrinters());
+
+  ipcMain.handle('settings:get', () => db.getSettings());
+  ipcMain.handle('settings:save', async (_evt, patch) => {
+    const updated = db.updateSettings(patch || {});
+    // Push updated pricing immediately to the Cloud Relay
+    relayClient.registerShop().catch(() => {});
+    return updated;
+  });
+  ipcMain.handle('settings:regenerateShopId', async () => {
+    const updated = db.regenerateShopId();
+    relayClient.registerShop().catch(() => {});
+    return updated;
+  });
+
+  ipcMain.handle('prints:list', (_evt, filter) => db.listPrintJobs(filter || {}));
+  ipcMain.handle('prints:add', (_evt, job) => {
+    const settings = db.getSettings();
+    const mode = String(job.print_type || 'BW').toUpperCase() === 'COLOR' ? 'COLOR' : 'BW';
+    const pages = Math.max(1, parseInt(job.pages, 10) || 1);
+    const copies = Math.max(1, parseInt(job.copies, 10) || 1);
+    const { perPage, totalCost } = calculatePrintCost({
+      pages,
+      copies,
+      mode,
+      sides: job.is_duplex ? 'TWO_SIDED' : 'ONE_SIDED',
+      paperSize: job.paper_size || 'A4',
+      binding: job.binding || 'NONE',
+      settings,
+    });
+    return db.addPrintJob({
+      ...job,
+      pages: pages * copies,
+      print_type: mode,
+      price_per_page: perPage,
+      total_cost: totalCost,
+      source: 'MANUAL',
+    });
+  });
+  ipcMain.handle('prints:toggleType', (_evt, id) => db.togglePrintJobType(id));
+  ipcMain.handle('prints:updatePages', (_evt, id, pages) => db.updatePrintJobPages(id, pages));
+  ipcMain.handle('prints:delete', (_evt, id) => db.deletePrintJob(id));
+
+  ipcMain.handle('services:catalogList', () => db.listCatalogServices());
+  ipcMain.handle('services:catalogAdd', (_evt, svc) => db.addCatalogService(svc || {}));
+  ipcMain.handle('services:catalogDelete', (_evt, id) => db.deleteCatalogService(id));
+  ipcMain.handle('services:recordSale', (_evt, sale) => db.recordServiceSale(sale || {}));
+  ipcMain.handle('services:recordsList', () => db.listServiceRecords(200));
+  ipcMain.handle('services:recordDelete', (_evt, id) => db.deleteServiceRecord(id));
+
+  ipcMain.handle('qr:info', async () => {
+    const urls = qrServer.getUrls();
+    const [wifiQrDataUrl, relayQrDataUrl] = await Promise.all([
+      qrServer.generateQrDataUrl(urls.wifiScanUrl),
+      urls.relayScanUrl ? qrServer.generateQrDataUrl(urls.relayScanUrl) : Promise.resolve(''),
+    ]);
+    return {
+      ...urls,
+      wifiQrDataUrl,
+      relayQrDataUrl,
+      relayStatus: relayClient.getStatus(),
+      jobs: db.listQrJobs(100),
+    };
+  });
+
+  ipcMain.handle('qr:jobs', () => db.listQrJobs(100));
+
+  ipcMain.handle('qr:approve', async (_evt, id, opts = {}) => {
+    const job = db.approveQrJob(id, {
+      paymentMethod: opts.paymentMethod || 'UPI',
+      paymentStatus: opts.paymentStatus || 'paid',
+      amountPaid: opts.amountPaid,
+      printerName: opts.printerName || '',
+    });
+    if (!job) return { ok: false, error: 'Job not found' };
+
+    // Notify relay if this job originated from 4G/5G
+    if (String(job.id).startsWith('relay_')) {
+      const relayJobId = String(job.id).replace(/^relay_/, '');
+      relayClient.ackJob(relayJobId, {
+        status: 'printing',
+        payment_status: job.payment_status,
+        dispatch_note: `Approved (${job.payment_method}) — sending to printer`,
+      }).catch(() => {});
+    }
+
+    const filePath = path.join(uploadsDir, job.stored_name);
+    printerManager.enqueueQrPrint(job, filePath, opts.printerName || '', (status, note) => {
+      const updated = db.getQrJob(job.id);
+      sendToRenderer('qr:job-updated', updated);
+      if (String(job.id).startsWith('relay_')) {
+        const relayJobId = String(job.id).replace(/^relay_/, '');
+        relayClient.ackJob(relayJobId, {
+          status,
+          payment_status: updated ? updated.payment_status : job.payment_status,
+          dispatch_note: note,
+        }).catch(() => {});
+      }
+    });
+
+    sendToRenderer('qr:job-updated', job);
+    return { ok: true, job };
+  });
+
+  ipcMain.handle('qr:reject', (_evt, id, reason) => {
+    const job = db.rejectQrJob(id, reason || 'Declined by owner');
+    if (job && String(job.id).startsWith('relay_')) {
+      const relayJobId = String(job.id).replace(/^relay_/, '');
+      relayClient.ackJob(relayJobId, {
+        status: 'cancelled',
+        payment_status: 'cancelled',
+        dispatch_note: job.dispatch_note,
+      }).catch(() => {});
+    }
+    sendToRenderer('qr:job-updated', job);
+    return { ok: true, job };
+  });
+
+  ipcMain.handle('qr:openFile', async (_evt, id) => {
+    const job = db.getQrJob(id);
+    if (!job || !job.stored_name) return { ok: false, error: 'File not found' };
+    const fullPath = path.join(uploadsDir, job.stored_name);
+    if (!fs.existsSync(fullPath)) return { ok: false, error: 'File was already removed or expired.' };
+    await shell.openPath(fullPath);
+    return { ok: true };
+  });
+
+  ipcMain.handle('qr:savePng', async (_evt, url, label) => {
+    const s = db.getSettings();
+    const res = await dialog.showSaveDialog(mainWindow, {
+      title: 'Save Shop QR Code PNG',
+      defaultPath: `PrintX-QR-${s.shop_id}-${label || 'shop'}.png`,
+      filters: [{ name: 'PNG Image', extensions: ['png'] }],
+    });
+    if (res.canceled || !res.filePath) return { ok: false };
+    const png = await qrServer.generateQrPngBuffer(url);
+    fs.writeFileSync(res.filePath, png);
+    return { ok: true, filePath: res.filePath };
+  });
+
+  ipcMain.handle('relay:syncNow', async () => {
+    await relayClient.syncNow();
+    return relayClient.getStatus();
+  });
+
+  ipcMain.handle('reports:get', (_evt, filter) => db.getReport(filter || {}));
+
+  ipcMain.handle('reports:exportCsv', async (_evt, filter) => {
+    const report = db.getReport(filter || {});
+    const res = await dialog.showSaveDialog(mainWindow, {
+      title: 'Export PrintX Report (CSV)',
+      defaultPath: `PrintX-Report-${localDateKey()}.csv`,
+      filters: [{ name: 'CSV Spreadsheet', extensions: ['csv'] }],
+    });
+    if (res.canceled || !res.filePath) return { ok: false };
+
+    const lines = [
+      ['Kind', 'Timestamp', 'Item / Document', 'Printer / Category', 'Mode', 'Pages / Qty', 'Paper', 'Unit Price', 'Total Cost', 'Payment', 'Source'].map(csvCell).join(','),
+    ];
+    for (const r of report.printRows) {
+      lines.push([
+        'PRINT', r.timestamp, r.document_name, r.printer_name, r.print_type,
+        r.pages, r.paper_size, r.price_per_page, r.total_cost, r.payment_method, r.source,
+      ].map(csvCell).join(','));
+    }
+    for (const s of report.serviceRows) {
+      lines.push([
+        'SERVICE', s.timestamp, s.service_name, 'Service', 'N/A',
+        s.quantity, 'N/A', s.unit_price, s.total_price, s.payment_method, 'COUNTER',
+      ].map(csvCell).join(','));
+    }
+    fs.writeFileSync(res.filePath, lines.join('\r\n'), 'utf8');
+    return { ok: true, filePath: res.filePath };
+  });
+
+  ipcMain.handle('data:reset', () => db.resetTransactionalData());
+  ipcMain.handle('shell:openExternal', (_evt, url) => shell.openExternal(String(url)));
+  ipcMain.handle('shell:showDb', () => {
+    if (db && db.dbPath) shell.showItemInFolder(db.dbPath);
+  });
+  ipcMain.handle('clipboard:write', (_evt, text) => {
+    clipboard.writeText(String(text || ''));
+    return true;
+  });
+}
+
+app.on('second-instance', () => {
+  if (mainWindow) {
+    if (mainWindow.isMinimized()) mainWindow.restore();
+    mainWindow.show();
+    mainWindow.focus();
+  }
+});
+
+app.whenReady().then(async () => {
+  try {
+    await bootstrapServices();
+    registerIpc();
+    await createWindow();
+  } catch (err) {
+    dialog.showErrorBox('PrintX Startup Error', String(err && err.stack ? err.stack : err));
+    app.quit();
+  }
+
+  app.on('activate', () => {
+    if (BrowserWindow.getAllWindows().length === 0) createWindow();
+  });
+});
+
+app.on('before-quit', async () => {
+  if (printerManager) printerManager.stopMonitoring();
+  if (relayClient) relayClient.stop();
+  if (qrServer) await qrServer.stop();
+  if (db) db.close();
+});
+
+app.on('window-all-closed', () => {
+  if (process.platform !== 'darwin') {
+    app.quit();
+  }
+});
