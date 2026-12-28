@@ -66,7 +66,7 @@ DEFAULT_SETTINGS = {
     "auto_print": False,
     "selected_printer": "",
     "public_relay_url": "",
-    "central_relay_url": "",
+    "central_relay_url": "https://printx-relay.onrender.com",
     "owner_pin_hash": ""
 }
 
@@ -175,8 +175,12 @@ def init_db():
                 "INSERT OR IGNORE INTO qr_settings (key, value) VALUES (?, ?);",
                 (k, json.dumps(val))
             )
-        # Ensure existing empty shop_id and shop_key get generated automatically
-        for key_name, gen_fn in (("shop_id", generate_shop_id), ("shop_key", generate_shop_key)):
+        # Ensure existing empty shop_id, shop_key, and central_relay_url get populated automatically
+        for key_name, gen_fn in (
+            ("shop_id", generate_shop_id),
+            ("shop_key", generate_shop_key),
+            ("central_relay_url", lambda: DEFAULT_SETTINGS["central_relay_url"]),
+        ):
             row = conn.execute("SELECT value FROM qr_settings WHERE key = ?;", (key_name,)).fetchone()
             existing = json.loads(row["value"]) if row else ""
             if not existing:
@@ -373,14 +377,18 @@ def fifo_print_worker():
             PRINT_QUEUE.task_done()
 
 
-def relay_post_json(url, payload, shop_key=None):
+def relay_post_json(url, payload, shop_key=None, timeout=25):
     data = json.dumps(payload).encode("utf-8")
     headers = {"Content-Type": "application/json"}
     if shop_key:
         headers["Authorization"] = f"Bearer {shop_key}"
     req = urllib.request.Request(url, data=data, headers=headers, method="POST")
-    with urllib.request.urlopen(req, timeout=8) as resp:
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8"))
+
+
+def push_status_async(job):
+    threading.Thread(target=push_status_to_central_relay, args=(dict(job),), daemon=True).start()
 
 
 def push_status_to_central_relay(job):
@@ -398,7 +406,8 @@ def push_status_to_central_relay(job):
                 "dispatch_note": job.get("dispatch_note"),
                 "delete_file": True
             },
-            shop_key=settings.get("shop_key", "")
+            shop_key=settings.get("shop_key", ""),
+            timeout=25
         )
     except Exception:
         pass
@@ -439,7 +448,7 @@ def central_relay_worker():
                 f"{relay_base}/api/shop/pull?shop={urllib.parse.quote(shop_id)}",
                 headers={"Authorization": f"Bearer {shop_key}"}
             )
-            with urllib.request.urlopen(req, timeout=8) as resp:
+            with urllib.request.urlopen(req, timeout=25) as resp:
                 pulled = json.loads(resp.read().decode("utf-8")).get("jobs", [])
 
             for rj in pulled:
@@ -447,7 +456,7 @@ def central_relay_worker():
                     f"{relay_base}/api/shop/jobs/{rj['id']}/file?shop={urllib.parse.quote(shop_id)}",
                     headers={"Authorization": f"Bearer {shop_key}"}
                 )
-                with urllib.request.urlopen(dl_req, timeout=20) as dl_resp:
+                with urllib.request.urlopen(dl_req, timeout=30) as dl_resp:
                     raw = dl_resp.read()
                 stored_path = os.path.join(UPLOADS_DIR, rj["stored_name"])
                 with open(stored_path, "wb") as f:
@@ -455,43 +464,53 @@ def central_relay_worker():
 
                 with DB_LOCK:
                     conn = db_connect()
-                    token_num = next_token_num(conn)
-                    token = rj.get("token") or f"PX-{token_num}"
-                    job = {
-                        "id": rj["id"], "token_num": token_num, "token": token,
-                        "filename": rj["filename"], "stored_name": rj["stored_name"],
-                        "ext": rj["ext"], "size_bytes": len(raw),
-                        "total_pages": rj["total_pages"], "pages": rj["pages"],
-                        "page_range": rj["page_range"], "copies": rj["copies"],
-                        "mode": rj["mode"], "sides": rj["sides"],
-                        "paper_size": rj["paper_size"], "orientation": rj["orientation"],
-                        "binding": rj["binding"], "customer_name": rj["customer_name"],
-                        "customer_phone": rj["customer_phone"], "notes": rj["notes"],
-                        "shop_id": shop_id, "cost": rj["cost"], "amount_paid": 0.0,
-                        "payment_status": "pending", "payment_method": "NONE",
-                        "approved_at": "", "status": "queued",
-                        "dispatch_note": "Received via PrintX Relay — waiting for approval",
-                        "created_at": rj["created_at"]
-                    }
-                    conn.execute("""
-                        INSERT OR IGNORE INTO qr_jobs
-                        (id, token_num, token, filename, stored_name, ext, size_bytes, total_pages, pages,
-                         page_range, copies, mode, sides, paper_size, orientation, binding,
-                         customer_name, customer_phone, notes, shop_id, cost, amount_paid,
-                         payment_status, payment_method, approved_at, status, dispatch_note, created_at)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
-                    """, (
-                        job["id"], job["token_num"], job["token"], job["filename"], job["stored_name"],
-                        job["ext"], job["size_bytes"], job["total_pages"], job["pages"], job["page_range"],
-                        job["copies"], job["mode"], job["sides"], job["paper_size"], job["orientation"],
-                        job["binding"], job["customer_name"], job["customer_phone"], job["notes"],
-                        job["shop_id"], job["cost"], job["amount_paid"], job["payment_status"],
-                        job["payment_method"], job["approved_at"], job["status"], job["dispatch_note"],
-                        job["created_at"]
-                    ))
-                    upsert_print_ledger(conn, job, settings)
-                    conn.commit()
-                    conn.close()
+                    already_id = conn.execute("SELECT id FROM qr_jobs WHERE id = ?;", (rj["id"],)).fetchone()
+                    if already_id:
+                        conn.close()
+                        job = {"id": rj["id"], "status": "queued", "payment_status": "pending",
+                               "dispatch_note": "Received via PrintX Relay"}
+                    else:
+                        token_num = next_token_num(conn)
+                        req_token = (rj.get("token") or "").strip()
+                        token_taken = conn.execute(
+                            "SELECT 1 FROM qr_jobs WHERE token = ?;", (req_token,)
+                        ).fetchone() if req_token else True
+                        token = req_token if (req_token and not token_taken) else f"PX-{token_num}"
+                        job = {
+                            "id": rj["id"], "token_num": token_num, "token": token,
+                            "filename": rj["filename"], "stored_name": rj["stored_name"],
+                            "ext": rj["ext"], "size_bytes": len(raw),
+                            "total_pages": rj["total_pages"], "pages": rj["pages"],
+                            "page_range": rj["page_range"], "copies": rj["copies"],
+                            "mode": rj["mode"], "sides": rj["sides"],
+                            "paper_size": rj["paper_size"], "orientation": rj["orientation"],
+                            "binding": rj["binding"], "customer_name": rj["customer_name"],
+                            "customer_phone": rj["customer_phone"], "notes": rj["notes"],
+                            "shop_id": shop_id, "cost": rj["cost"], "amount_paid": 0.0,
+                            "payment_status": "pending", "payment_method": "NONE",
+                            "approved_at": "", "status": "queued",
+                            "dispatch_note": "Received via PrintX Relay — waiting for approval",
+                            "created_at": rj["created_at"]
+                        }
+                        conn.execute("""
+                            INSERT OR IGNORE INTO qr_jobs
+                            (id, token_num, token, filename, stored_name, ext, size_bytes, total_pages, pages,
+                             page_range, copies, mode, sides, paper_size, orientation, binding,
+                             customer_name, customer_phone, notes, shop_id, cost, amount_paid,
+                             payment_status, payment_method, approved_at, status, dispatch_note, created_at)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                        """, (
+                            job["id"], job["token_num"], job["token"], job["filename"], job["stored_name"],
+                            job["ext"], job["size_bytes"], job["total_pages"], job["pages"], job["page_range"],
+                            job["copies"], job["mode"], job["sides"], job["paper_size"], job["orientation"],
+                            job["binding"], job["customer_name"], job["customer_phone"], job["notes"],
+                            job["shop_id"], job["cost"], job["amount_paid"], job["payment_status"],
+                            job["payment_method"], job["approved_at"], job["status"], job["dispatch_note"],
+                            job["created_at"]
+                        ))
+                        upsert_print_ledger(conn, job, settings)
+                        conn.commit()
+                        conn.close()
 
                 push_status_to_central_relay(job)
         except Exception:
@@ -1144,7 +1163,7 @@ class Handler(BaseHTTPRequestHandler):
                 conn.commit()
                 conn.close()
             PRINT_QUEUE.put(job_id)
-            push_status_to_central_relay(job)
+            push_status_async(job)
             return self.send_json(200, {"job": job, "queued_fifo": True})
 
         m = re.match(r"^/api/jobs/([^/]+)/status$", path)
@@ -1187,7 +1206,7 @@ class Handler(BaseHTTPRequestHandler):
                 upsert_print_ledger(conn, job, settings)
                 conn.commit()
                 conn.close()
-            push_status_to_central_relay(job)
+            push_status_async(job)
             return self.send_json(200, {"job": job})
 
         if path == "/api/qr/regenerate":
@@ -1262,8 +1281,9 @@ if __name__ == "__main__":
     print(f"  Shop ID              : {sid}")
     print(f"  Shop Kiosk Dashboard : http://localhost:{PORT}/")
     print(f"  Customer Scan (Wi-Fi): http://{lan}:{PORT}/scan?shop={sid}")
-    if s.get("public_relay_url"):
-        print(f"  Customer Scan (4G/5G): {s['public_relay_url']}/scan?shop={sid}")
+    relay_display = s.get("central_relay_url") or s.get("public_relay_url") or ""
+    if relay_display:
+        print(f"  Customer Scan (4G/5G): {relay_display}/scan?shop={sid}")
     try:
         server.serve_forever()
     except KeyboardInterrupt:

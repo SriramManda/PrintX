@@ -43,11 +43,11 @@
 
       <div id="relay-panel" style="display:none; margin-bottom:10px;">
         <div class="field" style="margin-bottom:6px;">
-          <label for="relay-url-input">Public HTTPS Relay / Tunnel URL (for 4G/5G)</label>
-          <input type="url" id="relay-url-input" placeholder="https://your-tunnel.trycloudflare.com">
+          <label for="relay-url-input">Cloud Relay URL (works on 4G/5G and Wi-Fi)</label>
+          <input type="url" id="relay-url-input" placeholder="https://printx-relay.onrender.com">
         </div>
         <button class="btn full" id="btn-save-relay" type="button">Save 4G/5G Relay URL</button>
-        <p class="sub" id="relay-hint" style="margin:6px 0 0;">Run <code>cloudflared tunnel --url http://localhost:8095</code> and paste the HTTPS link above for mobile data scanning.</p>
+        <p class="sub" id="relay-hint" style="margin:6px 0 0;">Default cloud relay: <code>https://printx-relay.onrender.com</code> (free tier may take up to 50s to wake after idle).</p>
       </div>
 
       <div class="qr-box">
@@ -182,6 +182,7 @@
   <script>
     let info = null;
     let qrMode = "wifi";
+    let qrModeInitialized = false;
     let knownJobIds = null;
     let currentJobs = [];
     let approvingJobId = null;
@@ -303,7 +304,7 @@
       if (qrMode === "relay" && !info.relay_scan_url) {
         hint.textContent = "No relay URL saved yet. Showing Wi-Fi QR until you save a public HTTPS relay URL above.";
       } else if (qrMode === "relay") {
-        hint.textContent = "4G/5G HTTPS relay active. Customers can scan from mobile data without shop Wi-Fi.";
+        hint.textContent = "4G/5G HTTPS relay active. Works on mobile data and Wi-Fi without router setup (free tier may take up to 50s to wake after idle).";
       }
 
       document.getElementById("qr-url").textContent = url;
@@ -321,7 +322,16 @@
       document.getElementById("rate-color").textContent = money(info.settings.color_price);
       document.getElementById("rate-disc").textContent = `${info.settings.duplex_discount_percent}%`;
       document.getElementById("auto-print-toggle").checked = !!info.settings.auto_print;
-      document.getElementById("relay-url-input").value = info.settings.public_relay_url || "";
+      document.getElementById("relay-url-input").value = info.settings.central_relay_url || info.settings.public_relay_url || "";
+      if (!qrModeInitialized && info.relay_scan_url) {
+        qrModeInitialized = true;
+        qrMode = "relay";
+        document.getElementById("mode-wifi").classList.remove("active");
+        document.getElementById("mode-relay").classList.add("active");
+        document.getElementById("mode-local").classList.remove("active");
+      } else {
+        qrModeInitialized = true;
+      }
       const rState = document.getElementById("remote-pin-state");
       if (info.settings.remote_owner_enabled) {
         rState.textContent = "Enabled (/owner)";
@@ -482,7 +492,7 @@
       await fetch("/api/settings", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ public_relay_url: val })
+        body: JSON.stringify({ central_relay_url: val, public_relay_url: "" })
       });
       await loadInfo();
       setQrMode("relay");
