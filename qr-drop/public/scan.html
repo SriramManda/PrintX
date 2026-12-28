@@ -263,6 +263,10 @@
         lastStatus = j.status;
         notifyCustomer(j.status, j.dispatch_note);
       }
+      if (j.status === "paid" && pollTimer) {
+        clearInterval(pollTimer);
+        pollTimer = null;
+      }
     }
 
     document.getElementById("upload-form").addEventListener("submit", async (e) => {

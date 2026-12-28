@@ -501,7 +501,7 @@ def central_relay_worker():
             shop_id = settings.get("shop_id") or ""
             shop_key = settings.get("shop_key") or ""
             if not relay_base or not shop_id or not shop_key:
-                time.sleep(4)
+                time.sleep(10)
                 continue
 
             reg_payload = {
@@ -611,7 +611,7 @@ def central_relay_worker():
                 push_status_to_central_relay(job)
         except Exception:
             pass
-        time.sleep(3)
+        time.sleep(10)
 
 
 def get_lan_ip():

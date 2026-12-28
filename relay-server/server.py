@@ -305,12 +305,13 @@ SCAN_HTML = """<!DOCTYPE html>
         document.getElementById("st-token").textContent="#"+j.token;
         document.getElementById("st-sum").textContent=`${j.pages} pg · ${j.copies} ${j.copies===1?"copy":"copies"} · ${j.mode}`;
         document.getElementById("st-cost").textContent="₹"+Number(j.cost).toFixed(2);
-        setInterval(async()=>{
+        const pxPoll = setInterval(async()=>{
           const sr=await fetch(`/api/status?shop=${encodeURIComponent(shopId)}&token=${encodeURIComponent(activeToken)}`);
           if(!sr.ok) return; const sj=await sr.json();
           document.getElementById("st-badge").textContent=sj.status.toUpperCase();
           document.getElementById("st-note").textContent=sj.dispatch_note||"Waiting";
-        },2500);
+          if(sj.status==="ready"||sj.status==="paid") clearInterval(pxPoll);
+        },5000);
       }catch(ex){errEl.textContent=ex.message;errEl.style.display="block";}
       finally{sbtn.disabled=false;sbtn.textContent="Send to Shop Printer";}
     };

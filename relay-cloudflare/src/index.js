@@ -110,12 +110,12 @@ function nowStamp() {
 
 async function authShop(env, request, shopId) {
   const auth = request.headers.get("Authorization") || "";
-  if (!auth.startsWith("Bearer ")) return false;
+  if (!auth.startsWith("Bearer ")) return null;
   const rawKey = auth.slice(7).trim();
-  if (!rawKey || !shopId) return false;
-  const row = await env.DB.prepare("SELECT shop_key_hash FROM shops WHERE shop_id = ?;").bind(shopId).first();
-  if (!row) return false;
-  return row.shop_key_hash === await sha256Hex(rawKey);
+  if (!rawKey || !shopId) return null;
+  const row = await env.DB.prepare("SELECT shop_key_hash, last_seen FROM shops WHERE shop_id = ?;").bind(shopId).first();
+  if (!row) return null;
+  return (row.shop_key_hash === await sha256Hex(rawKey)) ? row : null;
 }
 
 const SCAN_HTML = `<!DOCTYPE html>
@@ -242,12 +242,13 @@ const SCAN_HTML = `<!DOCTYPE html>
         document.getElementById("st-token").textContent="#"+j.token;
         document.getElementById("st-sum").textContent=\`\${j.pages} pg · \${j.copies} \${j.copies===1?"copy":"copies"} · \${j.mode}\`;
         document.getElementById("st-cost").textContent="₹"+Number(j.cost).toFixed(2);
-        setInterval(async()=>{
+        const pxPoll = setInterval(async()=>{
           const sr=await fetch(\`/api/status?shop=\${encodeURIComponent(shopId)}&token=\${encodeURIComponent(activeToken)}\`);
           if(!sr.ok) return; const sj=await sr.json();
           document.getElementById("st-badge").textContent=sj.status.toUpperCase();
           document.getElementById("st-note").textContent=sj.dispatch_note||"Waiting";
-        },2500);
+          if(sj.status==="ready"||sj.status==="paid") clearInterval(pxPoll);
+        },5000);
       }catch(ex){errEl.textContent=ex.message;errEl.style.display="block";}
       finally{sbtn.disabled=false;sbtn.textContent="Send to Shop Printer";}
     };
@@ -322,11 +323,16 @@ export default {
 
     if (method === "GET" && path === "/api/shop/pull") {
       const shopId = (url.searchParams.get("shop") || "").trim();
-      if (!(await authShop(env, request, shopId))) return json(401, { error: "Invalid shop key" });
+      const shopRow = await authShop(env, request, shopId);
+      if (!shopRow) return json(401, { error: "Invalid shop key" });
       const res = await env.DB.prepare(
         "SELECT * FROM relay_jobs WHERE shop_id = ? AND pulled = 0 ORDER BY created_at ASC LIMIT 25;"
       ).bind(shopId).all();
-      await env.DB.prepare("UPDATE shops SET last_seen = ? WHERE shop_id = ?;").bind(nowStamp(), shopId).run();
+      // Throttle last_seen writes to once every 5 minutes (~99% fewer D1 writes for 13+ shops)
+      const prevTs = shopRow.last_seen ? Date.parse(shopRow.last_seen.replace(" ", "T") + "Z") : 0;
+      if (!prevTs || Number.isNaN(prevTs) || (Date.now() - prevTs) > 5 * 60 * 1000) {
+        await env.DB.prepare("UPDATE shops SET last_seen = ? WHERE shop_id = ?;").bind(nowStamp(), shopId).run();
+      }
       return json(200, { jobs: res.results || [] });
     }
 
