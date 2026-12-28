@@ -610,6 +610,25 @@ def get_lan_ip():
 
 
 def list_printers():
+    if platform.system() == "Windows":
+        try:
+            out = subprocess.check_output(
+                ["powershell", "-NoProfile", "-Command", "Get-Printer | Select-Object -ExpandProperty Name"],
+                stderr=subprocess.DEVNULL, timeout=5
+            ).decode("utf-8", "ignore")
+            printers = [line.strip() for line in out.splitlines() if line.strip()]
+            if printers:
+                return printers
+        except Exception:
+            pass
+        try:
+            out = subprocess.check_output(
+                ["wmic", "printer", "get", "name"],
+                stderr=subprocess.DEVNULL, timeout=5
+            ).decode("utf-8", "ignore")
+            return [line.strip() for line in out.splitlines() if line.strip() and line.strip().lower() != "name"]
+        except Exception:
+            return []
     try:
         out = subprocess.check_output(["lpstat", "-p"], stderr=subprocess.DEVNULL, timeout=3).decode("utf-8", "ignore")
         printers = []
@@ -713,6 +732,32 @@ def dispatch_to_printer(job, settings):
     fpath = os.path.join(UPLOADS_DIR, job["stored_name"])
     if not os.path.exists(fpath):
         return False, "Uploaded file missing", None
+    if platform.system() == "Windows":
+        # Safe PowerShell PrintTo dispatch (uses env vars to avoid shell/quote injection)
+        env = os.environ.copy()
+        env["PX_FILE"] = os.path.abspath(fpath)
+        env["PX_PRINTER"] = target
+        try:
+            subprocess.check_output(
+                [
+                    "powershell", "-NoProfile", "-Command",
+                    "Start-Process -FilePath $env:PX_FILE -Verb PrintTo -ArgumentList $env:PX_PRINTER -WindowStyle Hidden -ErrorAction Stop"
+                ],
+                stderr=subprocess.STDOUT, timeout=15, env=env
+            )
+            notes = []
+            if int(job.get("copies", 1) or 1) > 1:
+                notes.append(f"verify {job['copies']} copies")
+            if job.get("sides") == "TWO_SIDED":
+                notes.append("duplex")
+            if job.get("mode") == "BW":
+                notes.append("grayscale")
+            if job.get("page_range") and job["page_range"].strip().lower() not in ("", "all"):
+                notes.append(f"pages {job['page_range']}")
+            suffix = f" ({', '.join(notes)}: check driver settings)" if notes else ""
+            return True, f"Sent to {target}{suffix}", None
+        except Exception:
+            return False, f"Use Preview or Download and press Ctrl+P to print on {target}", None
     cmd = ["lp", "-d", target, "-n", str(job["copies"]), "-t", f"PrintX_{job['token']}"]
     cmd += ["-o", "sides=two-sided-long-edge" if job["sides"] == "TWO_SIDED" else "sides=one-sided"]
     if job["paper_size"] in ("A4", "A3", "Letter", "Legal"):
