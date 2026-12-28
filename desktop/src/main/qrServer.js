@@ -78,6 +78,7 @@ class QrDropServer {
     this.port = 8095;
     this.running = false;
     this.lastError = null;
+    this.qrCache = new Map();
     fs.mkdirSync(this.uploadsDir, { recursive: true });
     this.cleanupExpiredUploads();
   }
@@ -115,12 +116,17 @@ class QrDropServer {
   }
 
   async generateQrDataUrl(text) {
-    return QRCode.toDataURL(String(text || ''), {
+    const key = String(text || '');
+    if (this.qrCache.has(key)) return this.qrCache.get(key);
+    const dataUrl = await QRCode.toDataURL(key, {
       width: 512,
       margin: 2,
       color: { dark: '#050505', light: '#FFFFFF' },
       errorCorrectionLevel: 'M',
     });
+    if (this.qrCache.size > 16) this.qrCache.clear();
+    this.qrCache.set(key, dataUrl);
+    return dataUrl;
   }
 
   async generateQrPngBuffer(text) {

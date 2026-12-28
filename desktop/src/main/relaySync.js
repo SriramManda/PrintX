@@ -80,6 +80,8 @@ class RelaySyncClient {
     this.onStatusChange = typeof onStatusChange === 'function' ? onStatusChange : () => {};
     this.timer = null;
     this.syncing = false;
+    this.lastRegisteredAt = 0;
+    this.registerIntervalMs = 5 * 60 * 1000;
     this.status = {
       state: 'idle', // idle | connected | offline | disabled
       lastSync: null,
@@ -141,6 +143,7 @@ class RelaySyncClient {
         timeout: 15000,
       });
       if (res.status >= 200 && res.status < 300) {
+        this.lastRegisteredAt = Date.now();
         this._setStatus('connected', null);
         return true;
       }
@@ -183,14 +186,29 @@ class RelaySyncClient {
     }
     this.syncing = true;
     try {
-      // Ensure registered (also updates live shop pricing on relay)
-      const ok = await this.registerShop();
-      if (!ok) return;
+      // Only re-register on startup, offline recovery, or every 5 minutes (saves ~50% relay traffic)
+      const needsRegister =
+        this.lastRegisteredAt === 0 ||
+        this.status.state !== 'connected' ||
+        Date.now() - this.lastRegisteredAt > this.registerIntervalMs;
 
-      const pullRes = await requestJson(
+      if (needsRegister) {
+        const ok = await this.registerShop();
+        if (!ok) return;
+      }
+
+      let pullRes = await requestJson(
         `${base}/api/shop/pull?shop=${encodeURIComponent(s.shop_id)}`,
         { headers: { Authorization: `Bearer ${s.shop_key}` } }
       );
+      if (pullRes.status === 401 || pullRes.status === 404) {
+        const ok = await this.registerShop();
+        if (!ok) return;
+        pullRes = await requestJson(
+          `${base}/api/shop/pull?shop=${encodeURIComponent(s.shop_id)}`,
+          { headers: { Authorization: `Bearer ${s.shop_key}` } }
+        );
+      }
       if (pullRes.status !== 200) {
         this._setStatus('offline', pullRes.data?.error || `HTTP ${pullRes.status}`);
         return;

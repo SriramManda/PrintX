@@ -35,6 +35,12 @@ const DEFAULT_CATALOG_SERVICES = [
   { name: 'Passport Photo', unit_price: 50.0, category: 'Photo' },
 ];
 
+function normalizeCurrencyCode(val) {
+  const s = String(val || 'INR').trim().toUpperCase();
+  const map = { '₹': 'INR', '$': 'USD', '€': 'EUR', '£': 'GBP', INR: 'INR', USD: 'USD', EUR: 'EUR', GBP: 'GBP' };
+  return map[s] || map[String(val || '').trim()] || 'INR';
+}
+
 function generateShopId() {
   const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
   const bytes = crypto.randomBytes(6);
@@ -297,6 +303,24 @@ class PrintXDatabase {
     ensureNonEmpty('shop_key', generateShopKey);
     ensureNonEmpty('central_relay_url', () => DEFAULT_SETTINGS.central_relay_url);
 
+    // Normalize legacy symbol-based currency values (e.g. "₹" -> "INR")
+    const curRow = this._get("SELECT value FROM qr_settings WHERE key = 'currency';");
+    if (curRow) {
+      let curVal = '';
+      try {
+        curVal = JSON.parse(curRow.value);
+      } catch {
+        curVal = curRow.value;
+      }
+      const norm = normalizeCurrencyCode(curVal);
+      if (norm !== curVal) {
+        this.db.run(
+          "INSERT INTO qr_settings (key, value) VALUES ('currency', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value;",
+          [JSON.stringify(norm)]
+        );
+      }
+    }
+
     const catCount = this._get('SELECT COUNT(*) AS cnt FROM service_catalog;');
     if (!catCount || Number(catCount.cnt) === 0) {
       const now = localTimestamp();
@@ -324,6 +348,7 @@ class PrintXDatabase {
       delete out.shop_key;
       delete out.owner_pin_hash;
     }
+    out.currency = normalizeCurrencyCode(out.currency);
     out.has_owner_pin = Boolean(this._getRawSetting('owner_pin_hash'));
     return out;
   }
