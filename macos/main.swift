@@ -1097,7 +1097,7 @@ struct ServicesView: View {
                     }
                 }
                 .frame(width: 240)
-                .onChange(of: selectedServiceId) { newId in
+                .onChange(of: selectedServiceId) { _, newId in
                     if let s = store.catalog.first(where: { $0.id == newId }) {
                         amountText = String(format: "%.2f", s.defaultPrice)
                     }
