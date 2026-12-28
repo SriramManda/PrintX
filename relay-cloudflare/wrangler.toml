@@ -6,7 +6,7 @@ compatibility_date = "2025-10-01"
 [[d1_databases]]
 binding = "DB"
 database_name = "printx-relay"
-database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
+database_id = "4d906357-7a72-4012-aac5-b9644948e8cd"
 
 # Optional free R2 bucket for 25 MB uploads (uncomment after creating bucket)
 # [[r2_buckets]]
