@@ -184,6 +184,11 @@ def init_db():
         conn.close()
 
 
+def safe_settings_for_api(s):
+    """Never expose secret shop_key over HTTP APIs."""
+    return {k: v for k, v in s.items() if k != "shop_key"}
+
+
 def get_settings():
     with DB_LOCK:
         conn = db_connect()
@@ -683,7 +688,7 @@ class Handler(BaseHTTPRequestHandler):
                     }
                 })
             lan_ip = get_lan_ip()
-            relay_base = (s.get("public_relay_url") or "").strip().rstrip("/")
+            relay_base = (s.get("central_relay_url") or s.get("public_relay_url") or "").strip().rstrip("/")
             relay_scan = f"{relay_base}/scan?shop={urllib.parse.quote(sid)}" if relay_base else ""
             return self.send_json(200, {
                 "shop_id": sid,
@@ -694,7 +699,7 @@ class Handler(BaseHTTPRequestHandler):
                 "local_scan_url": f"http://localhost:{PORT}/scan?shop={urllib.parse.quote(sid)}",
                 "relay_scan_url": relay_scan,
                 "cloudflared_available": bool(shutil.which("cloudflared")),
-                "settings": s,
+                "settings": safe_settings_for_api(s),
                 "printers": list_printers(),
                 "storage": "SQLite",
                 "db_path": PRINTX_DB
@@ -760,7 +765,7 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 rows = conn.execute("SELECT * FROM qr_jobs ORDER BY token_num DESC;").fetchall()
                 conn.close()
-            return self.send_json(200, {"jobs": [row_to_dict(r) for r in rows], "settings": get_settings()})
+            return self.send_json(200, {"jobs": [row_to_dict(r) for r in rows], "settings": safe_settings_for_api(get_settings())})
 
         m = re.match(r"^/api/jobs/([^/]+)/(file|preview)$", path)
         if m:
@@ -1029,7 +1034,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
             length = int(self.headers.get("Content-Length", "0") or "0")
             body = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
-            return self.send_json(200, {"settings": update_settings(body)})
+            return self.send_json(200, {"settings": safe_settings_for_api(update_settings(body))})
 
         self.send_response(404)
         self.end_headers()
