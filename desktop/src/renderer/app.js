@@ -19,9 +19,13 @@ const state = {
   qrMode: 'wifi',
   qrInfo: null,
   printers: [],
+  printerSession: { granted: false, printer: '', grantedAt: '' },
   activeModalJob: null,
   modalPayMethod: 'UPI',
 };
+
+let sharedAudioCtx = null;
+let logSearchTimer = null;
 
 const VIEW_META = {
   dashboard: { title: 'Overview.', sub: "Today's revenue, live printers, and recent counter activity." },
@@ -58,7 +62,13 @@ function toast(msg) {
 function playChime() {
   if (!state.settings.sound_enabled) return;
   try {
-    const ctx = new (window.AudioContext || window.webkitAudioContext)();
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) return;
+    if (!sharedAudioCtx || sharedAudioCtx.state === 'closed') {
+      sharedAudioCtx = new AudioCtx();
+    }
+    const ctx = sharedAudioCtx;
+    if (ctx.state === 'suspended') ctx.resume().catch(() => {});
     const notes = [880, 1174.66];
     notes.forEach((freq, i) => {
       const osc = ctx.createOscillator();
@@ -75,6 +85,26 @@ function playChime() {
     });
   } catch {
     // Ignore audio errors
+  }
+}
+
+function updatePrinterSessionUI(ps) {
+  state.printerSession = ps || { granted: false, printer: '', grantedAt: '' };
+  const granted = Boolean(state.printerSession.granted);
+  if ($('printer-session-dot')) {
+    $('printer-session-dot').className = `dot ${granted ? 'green' : 'amber'}`;
+    $('printer-session-label').textContent = granted ? 'Printer Access Granted' : 'Printer Locked';
+  }
+  if ($('qr-printer-access-badge')) {
+    $('qr-printer-access-badge').className = `badge ${granted ? 'green' : 'amber'}`;
+    $('qr-printer-access-badge').textContent = granted ? 'GRANTED' : 'LOCKED';
+  }
+  if ($('btn-printer-access')) {
+    $('btn-printer-access').textContent = granted ? 'Revoke Printer Access' : 'Grant Printer Access Once';
+    $('btn-printer-access').className = granted ? 'btn btn-outline-danger btn-sm full-width' : 'btn btn-primary btn-sm full-width';
+  }
+  if ($('qr-auto-print-toggle')) {
+    $('qr-auto-print-toggle').checked = Boolean(granted && state.settings.auto_print);
   }
 }
 
@@ -98,18 +128,20 @@ function updateRelayIndicator(relayStatus) {
   const text = s.state === 'connected'
     ? '4G/5G Relay Live'
     : s.state === 'offline'
-      ? `Relay Offline${s.lastError ? '' : ''}`
+      ? 'Relay Offline'
       : s.state === 'disabled'
         ? 'Relay Disabled'
         : '4G/5G Connecting…';
 
   $('relay-dot').className = `dot ${color}`;
   $('relay-label').textContent = text;
+  $('relay-label').title = s.lastError || '';
   if ($('qr-relay-dot')) {
     $('qr-relay-dot').className = `dot ${color}`;
     $('qr-relay-status-text').textContent = s.state === 'connected'
       ? `4G/5G Relay Connected (${s.lastSync ? s.lastSync.slice(11) : 'now'})`
       : text;
+    $('qr-relay-status-text').title = s.lastError || '';
   }
 }
 
@@ -155,6 +187,7 @@ async function loadDashboard() {
   $('qr-server-dot').className = `dot ${d.qrServer?.running ? 'green' : 'red'}`;
   $('qr-server-label').textContent = d.qrServer?.running ? `Wi-Fi QR :${d.qrServer.port}` : 'QR Engine Stopped';
   updateRelayIndicator(d.relayStatus);
+  updatePrinterSessionUI(d.printerSession);
 
   // Recent prints
   const tbody = $('dash-recent-prints');
@@ -299,9 +332,11 @@ function renderQrJobs(jobs) {
 
 async function loadQrView() {
   state.qrInfo = await window.printx.getQrInfo();
+  if (state.qrInfo.settings) state.settings = state.qrInfo.settings;
   renderQrDisplay();
   renderQrJobs(state.qrInfo.jobs || []);
   updateRelayIndicator(state.qrInfo.relayStatus);
+  updatePrinterSessionUI(state.qrInfo.printerSession);
 }
 
 // ---------------- Approval Modal ----------------
@@ -321,6 +356,10 @@ function openApprovalModal(job) {
   document.querySelectorAll('#modal-pay-seg button').forEach((b) => {
     b.classList.toggle('active', b.dataset.pay === 'UPI');
   });
+  if ($('modal-grant-session')) {
+    $('modal-grant-session').checked = false;
+    $('modal-grant-session').closest('.session-grant-check').style.display = state.printerSession.granted ? 'none' : 'flex';
+  }
   $('approval-modal').style.display = 'flex';
 }
 
@@ -563,6 +602,28 @@ $('btn-sync-relay').addEventListener('click', async () => {
   toast(st.state === 'connected' ? '4G/5G Relay synced' : `Relay: ${st.lastError || st.state}`);
 });
 
+$('btn-printer-access').addEventListener('click', async () => {
+  const grant = !state.printerSession.granted;
+  const res = await window.printx.setPrinterSession({ granted: grant });
+  state.settings = res.settings;
+  updatePrinterSessionUI(res.printerSession);
+  toast(grant ? 'Printer access granted for this session' : 'Printer access locked & Auto-Print turned off');
+});
+
+$('qr-auto-print-toggle').addEventListener('change', async (e) => {
+  const want = e.target.checked;
+  if (want && !state.printerSession.granted) {
+    const res = await window.printx.setPrinterSession({ granted: true, autoPrint: true });
+    state.settings = res.settings;
+    updatePrinterSessionUI(res.printerSession);
+    toast('Printer access granted & Auto-Print enabled for this session');
+    return;
+  }
+  state.settings = await window.printx.saveSettings({ auto_print: want });
+  updatePrinterSessionUI(state.printerSession);
+  toast(want ? 'Auto-Print enabled (Wi-Fi & 4G/5G)' : 'Auto-Print disabled — confirmation popup active');
+});
+
 // Modal controls
 document.querySelectorAll('#modal-pay-seg button').forEach((btn) => {
   btn.addEventListener('click', () => {
@@ -593,7 +654,9 @@ $('modal-approve').addEventListener('click', async () => {
   const res = await window.printx.approveQrJob(job.id, {
     paymentMethod: state.modalPayMethod,
     paymentStatus: payStatus,
+    grantSession: Boolean($('modal-grant-session')?.checked),
   });
+  if (res.printerSession) updatePrinterSessionUI(res.printerSession);
   closeApprovalModal();
   if (res.ok) {
     toast(`Approved ${job.token} (${state.modalPayMethod}) — printing!`);
@@ -631,7 +694,11 @@ $('manual-print-form').addEventListener('submit', async (e) => {
   loadDashboard();
 });
 
-['log-search', 'log-type-filter', 'log-from', 'log-to'].forEach((id) => {
+$('log-search').addEventListener('input', () => {
+  clearTimeout(logSearchTimer);
+  logSearchTimer = setTimeout(loadPrintLogs, 180);
+});
+['log-type-filter', 'log-from', 'log-to'].forEach((id) => {
   $(id).addEventListener('input', loadPrintLogs);
   $(id).addEventListener('change', loadPrintLogs);
 });
@@ -698,10 +765,18 @@ $('btn-reset-data').addEventListener('click', async () => {
 // Live push events from Electron main process
 window.printx.onEvent('qr:new-job', (job) => {
   playChime();
-  toast(`New QR Job ${job.token}: ${job.filename}`);
+  if (job.status === 'printing') {
+    toast(`Auto-printing ${job.token}: ${job.filename}`);
+  } else {
+    toast(`New QR Job ${job.token}: ${job.filename}`);
+    if (!state.activeModalJob) openApprovalModal(job);
+  }
   loadDashboard();
   if (state.view === 'qr') loadQrView();
-  if (!state.activeModalJob) openApprovalModal(job);
+});
+
+window.printx.onEvent('printer:session', (ps) => {
+  updatePrinterSessionUI(ps);
 });
 
 window.printx.onEvent('qr:job-updated', () => {

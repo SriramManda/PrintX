@@ -20,7 +20,8 @@ const DEFAULT_SETTINGS = {
   currency: 'INR',
   auto_monitor: true,
   default_printer: '',
-  central_relay_url: 'https://printx-relay.onrender.com',
+  auto_print: false,
+  central_relay_url: 'https://printx-relay.mandasriram072.workers.dev',
   sound_enabled: true,
   qr_port: 8095,
   owner_pin_hash: '',
@@ -303,6 +304,23 @@ class PrintXDatabase {
     ensureNonEmpty('shop_key', generateShopKey);
     ensureNonEmpty('central_relay_url', () => DEFAULT_SETTINGS.central_relay_url);
 
+    // Upgrade legacy sleeping Render default relay URL to zero-cold-start Cloudflare Workers
+    const relayRow = this._get("SELECT value FROM qr_settings WHERE key = 'central_relay_url';");
+    if (relayRow) {
+      let relayVal = '';
+      try {
+        relayVal = JSON.parse(relayRow.value);
+      } catch {
+        relayVal = relayRow.value;
+      }
+      if (String(relayVal || '').trim().replace(/\/+$/, '') === 'https://printx-relay.onrender.com') {
+        this.db.run(
+          "INSERT INTO qr_settings (key, value) VALUES ('central_relay_url', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value;",
+          [JSON.stringify(DEFAULT_SETTINGS.central_relay_url)]
+        );
+      }
+    }
+
     // Normalize legacy symbol-based currency values (e.g. "₹" -> "INR")
     const curRow = this._get("SELECT value FROM qr_settings WHERE key = 'currency';");
     if (curRow) {
@@ -374,6 +392,7 @@ class PrintXDatabase {
       'spiral_fee',
       'currency',
       'auto_monitor',
+      'auto_print',
       'default_printer',
       'central_relay_url',
       'sound_enabled',
@@ -393,7 +412,7 @@ class PrintXDatabase {
         if (k === 'central_relay_url') {
           v = String(v || '').trim().replace(/\/+$/, '');
         }
-        if (k === 'auto_monitor' || k === 'sound_enabled') {
+        if (k === 'auto_monitor' || k === 'auto_print' || k === 'sound_enabled') {
           v = Boolean(v);
         }
         this._run(
@@ -671,6 +690,38 @@ class PrintXDatabase {
     return this._all('SELECT * FROM qr_jobs ORDER BY created_at DESC, token_num DESC LIMIT ?;', [limit]);
   }
 
+  recordPrintLedgerForQr(job, { paymentStatus = 'pending', paymentMethod = 'NONE', printerName = '', timestamp = null } = {}) {
+    if (!job) return null;
+    const sourceKey = `QR:${job.token}`;
+    const existingPrint = this._get('SELECT * FROM print_jobs WHERE source_job_key = ?;', [sourceKey]);
+    if (existingPrint) return existingPrint;
+    const now = timestamp || localTimestamp();
+    const billedPages = Math.max(1, Number(job.pages) * Number(job.copies));
+    const perPage = round2(Number(job.cost) / billedPages);
+    this._run(
+      `INSERT INTO print_jobs
+        (operator_id, computer_name, printer_name, document_name, source_job_key, pages, print_type, paper_size, price_per_page, total_cost, needs_review, is_duplex, payment_status, payment_method, source, timestamp)
+       VALUES ('QR-DROP', ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, 'QR_DROP', ?);`,
+      [
+        job.customer_name || 'QR Customer',
+        printerName || this._getRawSetting('default_printer') || 'Default Printer',
+        `[${job.token}] ${job.filename}`,
+        sourceKey,
+        billedPages,
+        job.mode,
+        job.paper_size,
+        perPage,
+        round2(job.cost),
+        job.sides === 'TWO_SIDED' ? 1 : 0,
+        paymentStatus,
+        paymentMethod,
+        now,
+      ]
+    );
+    this.persistSync();
+    return this._get('SELECT * FROM print_jobs WHERE source_job_key = ?;', [sourceKey]);
+  }
+
   approveQrJob(id, { paymentMethod = 'UPI', paymentStatus = 'paid', amountPaid = null, printerName = '' } = {}) {
     const job = this.getQrJob(id);
     if (!job) return null;
@@ -679,45 +730,36 @@ class PrintXDatabase {
 
     this._run(
       `UPDATE qr_jobs
-       SET status = 'queued',
+       SET status = CASE WHEN status IN ('printed', 'printing', 'ready_manual') THEN status ELSE 'queued' END,
            payment_status = ?,
            payment_method = ?,
            amount_paid = ?,
            approved_at = ?,
-           dispatch_note = 'Approved — sending to printer'
+           dispatch_note = CASE WHEN status IN ('printed', 'printing', 'ready_manual') THEN dispatch_note ELSE 'Approved — sending to printer' END
        WHERE id = ?;`,
       [paymentStatus, paymentMethod, paidAmount, now, id]
     );
 
-    // Record into print_jobs atomically with a unique source_job_key to prevent double billing
+    // Record into print_jobs atomically (or update payment if already auto-printed)
     const sourceKey = `QR:${job.token}`;
     const existingPrint = this._get('SELECT id FROM print_jobs WHERE source_job_key = ?;', [sourceKey]);
-    if (!existingPrint) {
-      const billedPages = Math.max(1, Number(job.pages) * Number(job.copies));
-      const perPage = round2(Number(job.cost) / billedPages);
-      this._run(
-        `INSERT INTO print_jobs
-          (operator_id, computer_name, printer_name, document_name, source_job_key, pages, print_type, paper_size, price_per_page, total_cost, needs_review, is_duplex, payment_status, payment_method, source, timestamp)
-         VALUES ('QR-DROP', ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, 'QR_DROP', ?);`,
-        [
-          job.customer_name || 'QR Customer',
-          printerName || this._getRawSetting('default_printer') || 'Default Printer',
-          `[${job.token}] ${job.filename}`,
-          sourceKey,
-          billedPages,
-          job.mode,
-          job.paper_size,
-          perPage,
-          round2(job.cost),
-          job.sides === 'TWO_SIDED' ? 1 : 0,
-          paymentStatus,
-          paymentMethod,
-          now,
-        ]
-      );
+    if (existingPrint) {
+      if (printerName) {
+        this._run(
+          'UPDATE print_jobs SET payment_status = ?, payment_method = ?, printer_name = ? WHERE id = ?;',
+          [paymentStatus, paymentMethod, printerName, existingPrint.id]
+        );
+      } else {
+        this._run(
+          'UPDATE print_jobs SET payment_status = ?, payment_method = ? WHERE id = ?;',
+          [paymentStatus, paymentMethod, existingPrint.id]
+        );
+      }
+      this.persistSync();
+    } else {
+      this.recordPrintLedgerForQr(job, { paymentStatus, paymentMethod, printerName, timestamp: now });
     }
 
-    this.persistSync();
     return this.getQrJob(id);
   }
 

@@ -69,11 +69,12 @@ function parseMultipart(buffer, contentType) {
 }
 
 class QrDropServer {
-  constructor({ db, uploadsDir, onNewJob }) {
+  constructor({ db, uploadsDir, onNewJob, shouldAutoPrint }) {
     this.db = db;
     this.uploadsDir = uploadsDir;
     this.publicDir = path.join(__dirname, 'public');
     this.onNewJob = typeof onNewJob === 'function' ? onNewJob : () => {};
+    this.shouldAutoPrint = typeof shouldAutoPrint === 'function' ? shouldAutoPrint : () => false;
     this.server = null;
     this.port = 8095;
     this.running = false;
@@ -81,6 +82,9 @@ class QrDropServer {
     this.qrCache = new Map();
     fs.mkdirSync(this.uploadsDir, { recursive: true });
     this.cleanupExpiredUploads();
+    // Periodically purge uploaded files older than 24h for 24/7 cyber cafes
+    this.cleanupTimer = setInterval(() => this.cleanupExpiredUploads(), 6 * 3600 * 1000);
+    if (this.cleanupTimer.unref) this.cleanupTimer.unref();
   }
 
   cleanupExpiredUploads(maxAgeHours = 24) {
@@ -167,6 +171,10 @@ class QrDropServer {
   }
 
   stop() {
+    if (this.cleanupTimer) {
+      clearInterval(this.cleanupTimer);
+      this.cleanupTimer = null;
+    }
     return new Promise((resolve) => {
       if (!this.server) {
         this.running = false;
@@ -220,7 +228,7 @@ class QrDropServer {
       }
       if (pathname === '/api/health') {
         const s = this.db.getSettings();
-        return this._sendJson(res, 200, { ok: true, shop_id: s.shop_id, version: '3.0.1' });
+        return this._sendJson(res, 200, { ok: true, shop_id: s.shop_id, version: '3.1.0' });
       }
       if (pathname === '/api/info') {
         const s = this.db.getSettings();
@@ -336,6 +344,7 @@ class QrDropServer {
           settings,
         });
 
+        const autoGo = Boolean(this.shouldAutoPrint());
         const saved = this.db.addQrJob({
           id: jobId,
           filename: file.filename,
@@ -357,13 +366,15 @@ class QrDropServer {
           shop_id: settings.shop_id,
           origin: 'wifi',
           cost: totalCost,
-          status: 'awaiting_approval',
+          status: autoGo ? 'printing' : 'awaiting_approval',
           payment_status: 'pending',
-          dispatch_note: 'Received at counter — waiting for approval',
+          dispatch_note: autoGo
+            ? 'Auto-print (session access granted) — queued for printer'
+            : 'Received at counter — waiting for approval',
           created_at: localTimestamp(),
         });
 
-        this.onNewJob(saved);
+        this.onNewJob(saved, { autoPrint: autoGo });
         return this._sendJson(res, 201, { job: saved });
       } catch (err) {
         return this._sendJson(res, 500, { error: err.message || 'Upload failed.' });

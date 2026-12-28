@@ -8,7 +8,7 @@ const { PrintXDatabase } = require('./database');
 const { PrintManager } = require('./printer');
 const { QrDropServer } = require('./qrServer');
 const { RelaySyncClient } = require('./relaySync');
-const { calculatePrintCost, csvCell, localDateKey } = require('./billing');
+const { calculatePrintCost, csvCell, localDateKey, localTimestamp } = require('./billing');
 
 // Single-instance lock so opening PrintX again focuses the existing window
 const gotLock = app.requestSingleInstanceLock();
@@ -22,6 +22,42 @@ let printerManager = null;
 let qrServer = null;
 let relayClient = null;
 let uploadsDir = '';
+
+// In-memory only: resets automatically on every PrintX launch so the owner grants printer access once per session.
+const printerSession = {
+  granted: false,
+  printer: '',
+  grantedAt: '',
+};
+
+function canAutoPrint() {
+  if (!db) return false;
+  const s = db.getSettings();
+  return Boolean(s.auto_print && printerSession.granted);
+}
+
+function getPrinterSession() {
+  return { ...printerSession };
+}
+
+function setPrinterSession({ granted, printer, autoPrint } = {}) {
+  const isGranted = Boolean(granted);
+  if (typeof printer === 'string') {
+    db.updateSettings({ default_printer: printer });
+  }
+  const s = db.getSettings();
+  printerSession.granted = isGranted;
+  printerSession.printer = isGranted ? (s.default_printer || '') : '';
+  printerSession.grantedAt = isGranted ? localTimestamp() : '';
+  if (typeof autoPrint === 'boolean') {
+    db.updateSettings({ auto_print: isGranted && autoPrint });
+  } else if (!isGranted) {
+    db.updateSettings({ auto_print: false });
+  }
+  const snapshot = getPrinterSession();
+  sendToRenderer('printer:session', snapshot);
+  return { printerSession: snapshot, settings: db.getSettings() };
+}
 
 function sendToRenderer(channel, payload) {
   if (mainWindow && !mainWindow.isDestroyed()) {
@@ -110,7 +146,42 @@ async function bootstrapServices() {
   printerManager.startMonitoring(5000);
   printerManager.listPrinters().catch(() => {});
 
-  const handleIncomingQrJob = (job) => {
+  const dispatchQrToPrinter = (job, preferredPrinter = '') => {
+    const filePath = path.join(uploadsDir, job.stored_name);
+    printerManager.enqueueQrPrint(job, filePath, preferredPrinter || printerSession.printer || '', (status, note) => {
+      const updated = db.getQrJob(job.id);
+      sendToRenderer('qr:job-updated', updated);
+      if (String(job.id).startsWith('relay_')) {
+        const relayJobId = String(job.id).replace(/^relay_/, '');
+        relayClient.ackJob(relayJobId, {
+          status,
+          payment_status: updated ? updated.payment_status : job.payment_status,
+          dispatch_note: note,
+        }).catch(() => {});
+      }
+    });
+  };
+
+  const handleIncomingQrJob = (job, opts = {}) => {
+    if (opts && opts.autoPrint && canAutoPrint()) {
+      db.recordPrintLedgerForQr(job, {
+        paymentStatus: 'pending',
+        paymentMethod: 'NONE',
+        printerName: printerSession.printer || '',
+      });
+      dispatchQrToPrinter(job, printerSession.printer || '');
+      sendToRenderer('qr:new-job', job);
+      showOsNotification(
+        `Auto-Printing ${job.token}`,
+        `${job.customer_name}: ${job.filename} (${job.pages} pg × ${job.copies})`
+      );
+      return;
+    }
+    // Guard against the rare race where session access was revoked mid-sync
+    if (job.status === 'printing') {
+      db.updateQrJobStatus(job.id, 'awaiting_approval', 'Waiting for owner approval');
+      job = db.getQrJob(job.id) || job;
+    }
     sendToRenderer('qr:new-job', job);
     showOsNotification(
       `New QR Job ${job.token}`,
@@ -122,6 +193,7 @@ async function bootstrapServices() {
     db,
     uploadsDir,
     onNewJob: handleIncomingQrJob,
+    shouldAutoPrint: canAutoPrint,
   });
   await qrServer.start();
 
@@ -130,8 +202,9 @@ async function bootstrapServices() {
     uploadsDir,
     onNewJob: handleIncomingQrJob,
     onStatusChange: (status) => sendToRenderer('relay:status', status),
+    shouldAutoPrint: canAutoPrint,
   });
-  relayClient.start(6000);
+  relayClient.start(10000);
 }
 
 function registerIpc() {
@@ -150,12 +223,15 @@ function registerIpc() {
       ...summary,
       printers,
       settings: db.getSettings(),
+      printerSession: getPrinterSession(),
       qrServer: qrServer.getUrls(),
       relayStatus: relayClient.getStatus(),
     };
   });
 
   ipcMain.handle('printers:list', () => printerManager.listPrinters());
+  ipcMain.handle('printer:getSession', () => getPrinterSession());
+  ipcMain.handle('printer:setSession', (_evt, payload) => setPrinterSession(payload || {}));
 
   ipcMain.handle('settings:get', () => db.getSettings());
   ipcMain.handle('settings:save', async (_evt, patch) => {
@@ -215,6 +291,8 @@ function registerIpc() {
       ...urls,
       wifiQrDataUrl,
       relayQrDataUrl,
+      printerSession: getPrinterSession(),
+      settings: db.getSettings(),
       relayStatus: relayClient.getStatus(),
       jobs: db.listQrJobs(100),
     };
@@ -223,11 +301,19 @@ function registerIpc() {
   ipcMain.handle('qr:jobs', () => db.listQrJobs(100));
 
   ipcMain.handle('qr:approve', async (_evt, id, opts = {}) => {
+    if (opts.grantSession) {
+      setPrinterSession({
+        granted: true,
+        printer: opts.printerName || db.getSettings().default_printer || '',
+      });
+    }
+    const existing = db.getQrJob(id);
+    const alreadyDispatched = existing && ['printing', 'printed', 'ready_manual'].includes(existing.status);
     const job = db.approveQrJob(id, {
       paymentMethod: opts.paymentMethod || 'UPI',
       paymentStatus: opts.paymentStatus || 'paid',
       amountPaid: opts.amountPaid,
-      printerName: opts.printerName || '',
+      printerName: opts.printerName || printerSession.printer || '',
     });
     if (!job) return { ok: false, error: 'Job not found' };
 
@@ -235,28 +321,32 @@ function registerIpc() {
     if (String(job.id).startsWith('relay_')) {
       const relayJobId = String(job.id).replace(/^relay_/, '');
       relayClient.ackJob(relayJobId, {
-        status: 'printing',
+        status: alreadyDispatched ? job.status : 'printing',
         payment_status: job.payment_status,
-        dispatch_note: `Approved (${job.payment_method}) — sending to printer`,
+        dispatch_note: alreadyDispatched
+          ? `Payment recorded (${job.payment_method}) — ${job.dispatch_note}`
+          : `Approved (${job.payment_method}) — sending to printer`,
       }).catch(() => {});
     }
 
-    const filePath = path.join(uploadsDir, job.stored_name);
-    printerManager.enqueueQrPrint(job, filePath, opts.printerName || '', (status, note) => {
-      const updated = db.getQrJob(job.id);
-      sendToRenderer('qr:job-updated', updated);
-      if (String(job.id).startsWith('relay_')) {
-        const relayJobId = String(job.id).replace(/^relay_/, '');
-        relayClient.ackJob(relayJobId, {
-          status,
-          payment_status: updated ? updated.payment_status : job.payment_status,
-          dispatch_note: note,
-        }).catch(() => {});
-      }
-    });
+    if (!alreadyDispatched) {
+      const filePath = path.join(uploadsDir, job.stored_name);
+      printerManager.enqueueQrPrint(job, filePath, opts.printerName || printerSession.printer || '', (status, note) => {
+        const updated = db.getQrJob(job.id);
+        sendToRenderer('qr:job-updated', updated);
+        if (String(job.id).startsWith('relay_')) {
+          const relayJobId = String(job.id).replace(/^relay_/, '');
+          relayClient.ackJob(relayJobId, {
+            status,
+            payment_status: updated ? updated.payment_status : job.payment_status,
+            dispatch_note: note,
+          }).catch(() => {});
+        }
+      });
+    }
 
     sendToRenderer('qr:job-updated', job);
-    return { ok: true, job };
+    return { ok: true, job, printerSession: getPrinterSession() };
   });
 
   ipcMain.handle('qr:reject', (_evt, id, reason) => {

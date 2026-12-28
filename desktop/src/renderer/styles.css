@@ -514,6 +514,40 @@ html, body {
 }
 .relay-bar .link-btn { margin-left: auto; }
 
+.session-box {
+  background: var(--bg-grey);
+  border-radius: 12px;
+  padding: 12px;
+}
+.session-box-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+.full-width { width: 100%; justify-content: center; }
+.toggle-row.compact-toggle {
+  background: #fff;
+  border: 1px solid var(--border);
+  padding: 9px 11px;
+  border-radius: 10px;
+}
+.session-grant-check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--text-muted);
+  margin-top: 12px;
+  cursor: pointer;
+}
+.session-grant-check input[type="checkbox"] {
+  width: 16px;
+  height: 16px;
+  accent-color: var(--blue);
+}
+
 .qr-jobs-list { display: flex; flex-direction: column; gap: 12px; }
 .qr-job-card {
   border: 1px solid var(--border);

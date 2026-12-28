@@ -60,6 +60,10 @@
           <span class="dot amber" id="relay-dot"></span>
           <span id="relay-label">4G/5G Connecting…</span>
         </div>
+        <div class="status-row">
+          <span class="dot amber" id="printer-session-dot"></span>
+          <span id="printer-session-label">Printer Locked</span>
+        </div>
         <div class="shop-id-chip" id="sidebar-shop-id">PX-——</div>
       </div>
     </aside>
@@ -181,6 +185,26 @@
                 <span class="dot amber" id="qr-relay-dot"></span>
                 <span id="qr-relay-status-text">Checking 4G/5G relay…</span>
                 <button class="link-btn" id="btn-sync-relay">Sync</button>
+              </div>
+
+              <div class="divider"></div>
+
+              <div class="session-box">
+                <div class="session-box-head">
+                  <div>
+                    <span class="micro-label">PRINTER ACCESS (THIS SESSION)</span>
+                    <div class="small muted">Grant once while PrintX runs. Resets automatically on restart.</div>
+                  </div>
+                  <span class="badge amber" id="qr-printer-access-badge">LOCKED</span>
+                </div>
+                <button class="btn btn-ghost btn-sm full-width" id="btn-printer-access" type="button">Grant Printer Access Once</button>
+                <label class="toggle-row compact-toggle" style="margin-top:10px; margin-bottom:0;">
+                  <div>
+                    <strong>Auto-Print (Wi-Fi &amp; 4G/5G)</strong>
+                    <span>Print automatically after granting session access</span>
+                  </div>
+                  <input type="checkbox" id="qr-auto-print-toggle" />
+                </label>
               </div>
             </div>
           </div>
@@ -425,7 +449,8 @@
 
             <div class="field">
               <label for="set-relay-url">4G/5G Cloud Relay URL</label>
-              <input type="url" id="set-relay-url" placeholder="https://printx-relay.onrender.com" />
+              <input type="url" id="set-relay-url" placeholder="https://printx-relay.mandasriram072.workers.dev" />
+              <div class="small muted" style="margin-top:4px;">Default: Cloudflare Workers (zero cold start, free edge D1). Backup: https://printx-relay.onrender.com</div>
             </div>
 
             <label class="toggle-row">
@@ -484,6 +509,11 @@
           <button type="button" data-pay="PENDING">Pay Later</button>
         </div>
       </div>
+
+      <label class="session-grant-check">
+        <input type="checkbox" id="modal-grant-session" />
+        <span>Grant printer access for this session (don't ask again while running)</span>
+      </label>
 
       <div class="modal-actions">
         <button class="btn btn-ghost" id="modal-open-file">Preview File</button>

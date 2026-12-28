@@ -6,6 +6,8 @@ contextBridge.exposeInMainWorld('printx', {
   // Dashboard & Info
   getDashboard: () => ipcRenderer.invoke('dashboard:get'),
   getPrinters: () => ipcRenderer.invoke('printers:list'),
+  getPrinterSession: () => ipcRenderer.invoke('printer:getSession'),
+  setPrinterSession: (payload) => ipcRenderer.invoke('printer:setSession', payload),
   getAppInfo: () => ipcRenderer.invoke('app:info'),
 
   // Settings
@@ -54,6 +56,7 @@ contextBridge.exposeInMainWorld('printx', {
       'qr:job-updated',
       'print:detected',
       'relay:status',
+      'printer:session',
     ]);
     if (!allowed.has(channel)) return () => {};
     const listener = (_evt, payload) => handler(payload);

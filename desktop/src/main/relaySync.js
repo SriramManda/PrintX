@@ -73,13 +73,19 @@ function downloadBinary(urlStr, { headers = {}, timeout = 30000 } = {}) {
  * Uses only Node's built-in http/https — zero extra tools required.
  */
 class RelaySyncClient {
-  constructor({ db, uploadsDir, onNewJob, onStatusChange }) {
+  constructor({ db, uploadsDir, onNewJob, onStatusChange, shouldAutoPrint }) {
     this.db = db;
     this.uploadsDir = uploadsDir;
     this.onNewJob = typeof onNewJob === 'function' ? onNewJob : () => {};
     this.onStatusChange = typeof onStatusChange === 'function' ? onStatusChange : () => {};
+    this.shouldAutoPrint = typeof shouldAutoPrint === 'function' ? shouldAutoPrint : () => false;
     this.timer = null;
     this.syncing = false;
+    this.stopped = false;
+    this.baseIntervalMs = 10000;
+    this.currentIntervalMs = 10000;
+    this.maxBackoffMs = 60000;
+    this.consecutiveErrors = 0;
     this.lastRegisteredAt = 0;
     this.registerIntervalMs = 5 * 60 * 1000;
     this.status = {
@@ -102,16 +108,29 @@ class RelaySyncClient {
     this.onStatusChange(this.getStatus());
   }
 
-  start(intervalMs = 6000) {
+  _scheduleNext(delayMs) {
+    if (this.stopped) return;
+    if (this.timer) clearTimeout(this.timer);
+    this.timer = setTimeout(async () => {
+      await this.syncNow();
+      this._scheduleNext(this.currentIntervalMs);
+    }, delayMs);
+    if (this.timer.unref) this.timer.unref();
+  }
+
+  start(intervalMs = 10000) {
+    this.stopped = false;
+    this.baseIntervalMs = Math.max(5000, intervalMs);
+    this.currentIntervalMs = this.baseIntervalMs;
     if (this.timer) return;
-    // Register & pull shortly after app start
-    setTimeout(() => this.syncNow(), 1200);
-    this.timer = setInterval(() => this.syncNow(), intervalMs);
+    // Register & pull shortly after app start, then poll at 10s (backoff up to 60s on errors)
+    this._scheduleNext(1200);
   }
 
   stop() {
+    this.stopped = true;
     if (this.timer) {
-      clearInterval(this.timer);
+      clearTimeout(this.timer);
       this.timer = null;
     }
   }
@@ -144,12 +163,18 @@ class RelaySyncClient {
       });
       if (res.status >= 200 && res.status < 300) {
         this.lastRegisteredAt = Date.now();
+        this.consecutiveErrors = 0;
+        this.currentIntervalMs = this.baseIntervalMs;
         this._setStatus('connected', null);
         return true;
       }
+      this.consecutiveErrors += 1;
+      this.currentIntervalMs = Math.min(this.maxBackoffMs, this.baseIntervalMs * Math.pow(2, Math.min(3, this.consecutiveErrors)));
       this._setStatus('offline', res.data?.error || `HTTP ${res.status}`);
       return false;
     } catch (err) {
+      this.consecutiveErrors += 1;
+      this.currentIntervalMs = Math.min(this.maxBackoffMs, this.baseIntervalMs * Math.pow(2, Math.min(3, this.consecutiveErrors)));
       this._setStatus('offline', err.message || 'Unreachable');
       return false;
     }
@@ -210,6 +235,8 @@ class RelaySyncClient {
         );
       }
       if (pullRes.status !== 200) {
+        this.consecutiveErrors += 1;
+        this.currentIntervalMs = Math.min(this.maxBackoffMs, this.baseIntervalMs * Math.pow(2, Math.min(3, this.consecutiveErrors)));
         this._setStatus('offline', pullRes.data?.error || `HTTP ${pullRes.status}`);
         return;
       }
@@ -235,6 +262,7 @@ class RelaySyncClient {
           continue;
         }
 
+        const autoGo = Boolean(this.shouldAutoPrint());
         const saved = this.db.addQrJob({
           id: `relay_${rj.id}`,
           filename: rj.filename || 'document',
@@ -256,24 +284,32 @@ class RelaySyncClient {
           shop_id: s.shop_id,
           origin: 'cloud_4g5g',
           cost: rj.cost || 0,
-          status: 'awaiting_approval',
+          status: autoGo ? 'printing' : 'awaiting_approval',
           payment_status: 'pending',
-          dispatch_note: 'Received via 4G/5G Relay — waiting for approval',
+          dispatch_note: autoGo
+            ? 'Auto-print (session access granted) — queued for printer'
+            : 'Received via 4G/5G Relay — waiting for approval',
           created_at: rj.created_at || localTimestamp(),
         });
 
         await this.ackJob(rj.id, {
-          status: 'received',
+          status: autoGo ? 'printing' : 'received',
           payment_status: 'pending',
-          dispatch_note: 'Received by shop PC — waiting for approval',
+          dispatch_note: autoGo
+            ? 'Auto-print (session access granted) — sending to printer'
+            : 'Received by shop PC — waiting for approval',
           delete_file: true,
         });
 
-        this.onNewJob(saved);
+        this.onNewJob(saved, { autoPrint: autoGo });
       }
 
+      this.consecutiveErrors = 0;
+      this.currentIntervalMs = this.baseIntervalMs;
       this._setStatus('connected', null);
     } catch (err) {
+      this.consecutiveErrors += 1;
+      this.currentIntervalMs = Math.min(this.maxBackoffMs, this.baseIntervalMs * Math.pow(2, Math.min(3, this.consecutiveErrors)));
       this._setStatus('offline', err.message || 'Sync error');
     } finally {
       this.syncing = false;

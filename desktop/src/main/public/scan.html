@@ -222,11 +222,15 @@
             cancelled: 'Request declined by counter.'
           };
           $('live-status').textContent = labelMap[d.status] || d.dispatch_note || d.status;
-          $('live-status').className = `status-pill ${d.status === 'printed' ? 'done' : d.status === 'cancelled' ? 'err' : ''}`;
+          $('live-status').className = `status-pill ${d.status === 'printed' ? 'done' : d.status === 'cancelled' || d.status === 'error' ? 'err' : ''}`;
+          if (['printed', 'cancelled', 'error', 'paid'].includes(d.status) && pollTimer) {
+            clearInterval(pollTimer);
+            pollTimer = null;
+          }
         } catch {}
       };
       tick();
-      pollTimer = setInterval(tick, 3000);
+      pollTimer = setInterval(tick, 5000);
     }
 
     $('upload-form').addEventListener('submit', async (e) => {
