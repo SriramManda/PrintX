@@ -261,6 +261,46 @@ class PrintXDatabase {
       payment_method: "TEXT NOT NULL DEFAULT 'CASH'",
       notes: "TEXT NOT NULL DEFAULT ''",
     });
+
+    // Migrate legacy service_catalog (service_name / default_price / is_active) cleanly
+    const catCols = new Set(this._all('PRAGMA table_info(service_catalog);').map((r) => r.name));
+    if (catCols.has('service_name') && !catCols.has('active')) {
+      const legacyRows = this._all('SELECT * FROM service_catalog ORDER BY id ASC;');
+      const now = localTimestamp();
+      this.db.run('ALTER TABLE service_catalog RENAME TO service_catalog_legacy;');
+      this.db.run(`
+        CREATE TABLE service_catalog (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          name TEXT NOT NULL,
+          unit_price REAL NOT NULL DEFAULT 0.0,
+          category TEXT NOT NULL DEFAULT 'General',
+          active INTEGER NOT NULL DEFAULT 1,
+          created_at TEXT NOT NULL
+        );
+      `);
+      for (const r of legacyRows) {
+        this.db.run(
+          'INSERT INTO service_catalog (id, name, unit_price, category, active, created_at) VALUES (?, ?, ?, ?, ?, ?);',
+          [
+            r.id,
+            String(r.service_name || r.name || 'Service'),
+            Number(r.default_price ?? r.unit_price ?? 0),
+            String(r.category || 'General'),
+            r.is_active == null ? 1 : Number(r.is_active),
+            String(r.created_at || now),
+          ]
+        );
+      }
+      this.db.run('DROP TABLE service_catalog_legacy;');
+    } else {
+      this._ensureColumns('service_catalog', {
+        name: "TEXT NOT NULL DEFAULT 'Service'",
+        unit_price: 'REAL NOT NULL DEFAULT 0.0',
+        category: "TEXT NOT NULL DEFAULT 'General'",
+        active: 'INTEGER NOT NULL DEFAULT 1',
+        created_at: "TEXT NOT NULL DEFAULT ''",
+      });
+    }
   }
 
   _ensureColumns(table, cols) {
@@ -456,13 +496,14 @@ class PrintXDatabase {
 
   // ---------------- Print Jobs ----------------
   addPrintJob(job) {
-    const sourceKey = String(job.source_job_key || '').trim();
-    if (sourceKey) {
-      const dup = this._get('SELECT id FROM print_jobs WHERE source_job_key = ?;', [sourceKey]);
+    const rawSourceKey = String(job.source_job_key || '').trim();
+    if (rawSourceKey) {
+      const dup = this._get('SELECT id FROM print_jobs WHERE source_job_key = ?;', [rawSourceKey]);
       if (dup) return null;
-      const mapped = this._get('SELECT qr_token FROM cups_qr_map WHERE cups_job_key = ?;', [sourceKey]);
+      const mapped = this._get('SELECT qr_token FROM cups_qr_map WHERE cups_job_key = ?;', [rawSourceKey]);
       if (mapped) return null;
     }
+    const sourceKey = rawSourceKey || `MANUAL:${Date.now()}:${crypto.randomBytes(3).toString('hex')}`;
 
     const pages = Math.max(1, parseInt(job.pages, 10) || 1);
     const printType = String(job.print_type || 'BW').toUpperCase() === 'COLOR' ? 'COLOR' : 'BW';
