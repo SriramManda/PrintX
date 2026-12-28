@@ -18,9 +18,9 @@ PrintX for Windows 11 / 10 - Quick Start
 4. Shop Setup inside QR Drop:
    - Click "Edit Shop Name & Prices" to set your Shop Name, B&W, Color,
      Two-sided discount %, A3 multiplier, Staple fee, and Spiral binding fee.
-   - The "4G / 5G" tab uses the permanent PrintX cloud relay by default:
-     https://printx-relay.onrender.com (no Cloudflare or router setup needed;
-     free tier may take up to ~50s to wake up after inactivity).
+   - The "4G / 5G" tab uses the free, zero-cold-start PrintX cloud relay by default:
+     https://printx-relay.mandasriram072.workers.dev (Cloudflare Workers + D1).
+     Backup relay: https://printx-relay.onrender.com (no router setup needed).
    - Click "Download QR PNG", print it, and stick it on your counter.
    - Click "Enable Sound & Alerts" once so new jobs chime instantly.
 

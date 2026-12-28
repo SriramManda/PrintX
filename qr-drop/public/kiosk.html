@@ -44,10 +44,10 @@
       <div id="relay-panel" style="display:none; margin-bottom:10px;">
         <div class="field" style="margin-bottom:6px;">
           <label for="relay-url-input">Cloud Relay URL (works on 4G/5G and Wi-Fi)</label>
-          <input type="url" id="relay-url-input" placeholder="https://printx-relay.onrender.com">
+          <input type="url" id="relay-url-input" placeholder="https://printx-relay.mandasriram072.workers.dev">
         </div>
         <button class="btn full" id="btn-save-relay" type="button">Save 4G/5G Relay URL</button>
-        <p class="sub" id="relay-hint" style="margin:6px 0 0;">Default cloud relay: <code>https://printx-relay.onrender.com</code> (free tier may take up to 50s to wake after idle).</p>
+        <p class="sub" id="relay-hint" style="margin:6px 0 0;">Default cloud relay: <code>https://printx-relay.mandasriram072.workers.dev</code> (zero cold start, free edge D1). Backup: <code>https://printx-relay.onrender.com</code>.</p>
       </div>
 
       <div class="qr-box">
@@ -357,7 +357,7 @@
       if (qrMode === "relay" && !info.relay_scan_url) {
         hint.textContent = "No relay URL saved yet. Showing Wi-Fi QR until you save a public HTTPS relay URL above.";
       } else if (qrMode === "relay") {
-        hint.textContent = "4G/5G HTTPS relay active. Works on mobile data and Wi-Fi without router setup (free tier may take up to 50s to wake after idle).";
+        hint.textContent = "4G/5G HTTPS cloud relay active. Zero cold start on Cloudflare Workers + D1 — works on mobile data and Wi-Fi with no router setup.";
       }
 
       document.getElementById("qr-url").textContent = url;

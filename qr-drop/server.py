@@ -66,7 +66,7 @@ DEFAULT_SETTINGS = {
     "auto_print": False,
     "selected_printer": "",
     "public_relay_url": "",
-    "central_relay_url": "https://printx-relay.onrender.com",
+    "central_relay_url": "https://printx-relay.mandasriram072.workers.dev",
     "owner_pin_hash": ""
 }
 
@@ -175,11 +175,19 @@ def init_db():
                 "INSERT OR IGNORE INTO qr_settings (key, value) VALUES (?, ?);",
                 (k, json.dumps(val))
             )
-        # Ensure existing empty shop_id, shop_key, and central_relay_url get populated automatically
+        # Upgrade empty or legacy Render free-tier default to zero-cold-start Cloudflare Workers relay
+        row_rl = conn.execute("SELECT value FROM qr_settings WHERE key = 'central_relay_url';").fetchone()
+        existing_rl = json.loads(row_rl["value"]) if row_rl else ""
+        if not existing_rl or existing_rl == "https://printx-relay.onrender.com":
+            conn.execute(
+                "INSERT INTO qr_settings (key, value) VALUES ('central_relay_url', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value;",
+                (json.dumps(DEFAULT_SETTINGS["central_relay_url"]),)
+            )
+        # Ensure existing empty shop_id and shop_key get populated automatically
         for key_name, gen_fn in (
             ("shop_id", generate_shop_id),
             ("shop_key", generate_shop_key),
-            ("central_relay_url", lambda: DEFAULT_SETTINGS["central_relay_url"]),
         ):
             row = conn.execute("SELECT value FROM qr_settings WHERE key = ?;", (key_name,)).fetchone()
             existing = json.loads(row["value"]) if row else ""
@@ -441,12 +449,18 @@ def fifo_print_worker():
 
 def relay_post_json(url, payload, shop_key=None, timeout=25):
     data = json.dumps(payload).encode("utf-8")
-    headers = {"Content-Type": "application/json"}
+    headers = {"Content-Type": "application/json", "User-Agent": "PrintX-Shop/1.0"}
     if shop_key:
         headers["Authorization"] = f"Bearer {shop_key}"
-    req = urllib.request.Request(url, data=data, headers=headers, method="POST")
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+    for attempt in range(2):
+        try:
+            req = urllib.request.Request(url, data=data, headers=headers, method="POST")
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except Exception:
+            if attempt == 1:
+                raise
+            time.sleep(0.5)
 
 
 def push_status_async(job):
@@ -508,7 +522,7 @@ def central_relay_worker():
 
             req = urllib.request.Request(
                 f"{relay_base}/api/shop/pull?shop={urllib.parse.quote(shop_id)}",
-                headers={"Authorization": f"Bearer {shop_key}"}
+                headers={"Authorization": f"Bearer {shop_key}", "User-Agent": "PrintX-Shop/1.0"}
             )
             with urllib.request.urlopen(req, timeout=25) as resp:
                 pulled = json.loads(resp.read().decode("utf-8")).get("jobs", [])
@@ -516,7 +530,7 @@ def central_relay_worker():
             for rj in pulled:
                 dl_req = urllib.request.Request(
                     f"{relay_base}/api/shop/jobs/{rj['id']}/file?shop={urllib.parse.quote(shop_id)}",
-                    headers={"Authorization": f"Bearer {shop_key}"}
+                    headers={"Authorization": f"Bearer {shop_key}", "User-Agent": "PrintX-Shop/1.0"}
                 )
                 with urllib.request.urlopen(dl_req, timeout=30) as dl_resp:
                     raw = dl_resp.read()
