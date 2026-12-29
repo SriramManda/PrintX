@@ -3,7 +3,10 @@
   "productName": "PrintX",
   "version": "3.1.0",
   "description": "All-in-one Print Shop & Cyber Cafe Manager with Built-in QR Drop, Auto Print Tracking, Billing, Services, and Cloud Relay",
-  "author": "Sriram Manda <printxmb@gmail.com>",
+  "author": {
+    "name": "Sriram",
+    "email": "printxmb@gmail.com"
+  },
   "license": "MIT",
   "homepage": "https://printxwebsite-delta.vercel.app/",
   "main": "src/main/main.js",
@@ -26,7 +29,7 @@
   "build": {
     "appId": "com.printx.desktop",
     "productName": "PrintX",
-    "copyright": "Copyright © 2026 Sriram Manda",
+    "copyright": "Copyright © 2026 Sriram",
     "directories": {
       "output": "dist",
       "buildResources": "build"

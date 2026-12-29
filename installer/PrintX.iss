@@ -6,7 +6,7 @@
 
 #define MyAppName "PrintX"
 #define MyAppVersion "2.0.0"
-#define MyAppPublisher "PrintX"
+#define MyAppPublisher "Sriram"
 #define MyAppExeName "PrintXAdmin.exe"
 
 [Setup]
@@ -29,7 +29,7 @@ MinVersion=6.1sp1
 UninstallDisplayIcon={app}\Wlogo.ico
 UninstallDisplayName=PrintX - Print and Service Manager
 VersionInfoVersion=2.0.0.0
-VersionInfoCompany=PrintX
+VersionInfoCompany=Sriram
 VersionInfoDescription=PrintX Installer
 VersionInfoProductName=PrintX
 VersionInfoProductVersion=2.0.0

@@ -30,4 +30,4 @@ All modules use local SQLite storage with zero external server required for sing
 
 ## License
 
-Free and open source under the [MIT License](LICENSE). Copyright (c) 2026 Sriram Manda.
+Free and open source under the [MIT License](LICENSE). Copyright (c) 2026 Sriram.
