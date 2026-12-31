@@ -101,8 +101,22 @@ class PrintXDatabase {
 
     this._createSchema();
     this._seedDefaults();
+    this._pruneOldOperationalData();
     this.persistSync();
     return this;
+  }
+
+  _pruneOldOperationalData() {
+    // Keep financial ledgers (print_jobs, service_records) intact for 10+ years,
+    // while pruning old transient mapping/QR queue rows so sql.js stays fast in RAM.
+    try {
+      const mapCutoff = localTimestamp(new Date(Date.now() - 30 * 24 * 3600 * 1000));
+      const qrCutoff = localTimestamp(new Date(Date.now() - 365 * 24 * 3600 * 1000));
+      this.db.run('DELETE FROM cups_qr_map WHERE created_at < ?;', [mapCutoff]);
+      this.db.run("DELETE FROM qr_jobs WHERE status IN ('printed', 'cancelled', 'error') AND created_at < ?;", [qrCutoff]);
+    } catch {
+      // Non-fatal
+    }
   }
 
   persistSync() {
