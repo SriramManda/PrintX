@@ -779,7 +779,14 @@ window.printx.onEvent('printer:session', (ps) => {
   updatePrinterSessionUI(ps);
 });
 
-window.printx.onEvent('qr:job-updated', () => {
+window.printx.onEvent('qr:job-updated', (job) => {
+  if (job && job.status === 'ready_manual') {
+    toast(`${job.token}: ${job.dispatch_note || 'Auto-print failed — click Open File to print manually.'}`);
+  } else if (job && job.status === 'error') {
+    toast(`${job.token}: ${job.dispatch_note || 'Print failed.'}`);
+  } else if (job && job.status === 'printed') {
+    toast(`${job.token} sent to printer!`);
+  }
   if (state.view === 'qr') loadQrView();
   loadDashboard();
 });

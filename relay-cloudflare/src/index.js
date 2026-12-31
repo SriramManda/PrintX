@@ -245,9 +245,10 @@ const SCAN_HTML = `<!DOCTYPE html>
         const pxPoll = setInterval(async()=>{
           const sr=await fetch(\`/api/status?shop=\${encodeURIComponent(shopId)}&token=\${encodeURIComponent(activeToken)}\`);
           if(!sr.ok) return; const sj=await sr.json();
-          document.getElementById("st-badge").textContent=sj.status.toUpperCase();
+          const st=String(sj.status||"").toLowerCase();
+          document.getElementById("st-badge").textContent=st.replace(/_/g," ").toUpperCase();
           document.getElementById("st-note").textContent=sj.dispatch_note||"Waiting";
-          if(sj.status==="ready"||sj.status==="paid") clearInterval(pxPoll);
+          if(["printed","ready_manual","cancelled","error","ready","paid"].includes(st)) clearInterval(pxPoll);
         },5000);
       }catch(ex){errEl.textContent=ex.message;errEl.style.display="block";}
       finally{sbtn.disabled=false;sbtn.textContent="Send to Shop Printer";}

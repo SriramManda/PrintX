@@ -4,7 +4,56 @@ const { execFile } = require('child_process');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const { pathToFileURL } = require('url');
 const { normalizePageRangeArg } = require('./billing');
+
+const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp']);
+
+function resolveSumatraPdfPath() {
+  const candidates = [
+    process.resourcesPath
+      ? path.join(process.resourcesPath, 'app.asar.unpacked', 'node_modules', 'pdf-to-printer', 'dist', 'SumatraPDF-3.4.6-32.exe')
+      : null,
+    path.join(__dirname, '..', '..', 'node_modules', 'pdf-to-printer', 'dist', 'SumatraPDF-3.4.6-32.exe'),
+  ].filter(Boolean);
+
+  for (const p of candidates) {
+    if (fs.existsSync(p)) return p;
+  }
+  return undefined;
+}
+
+function escapeHtml(str) {
+  return String(str == null ? '' : str)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function mapPaperSize(paperSize) {
+  const upper = String(paperSize || 'A4').toUpperCase();
+  if (upper === 'A3') return 'A3';
+  if (upper === 'LETTER') return 'Letter';
+  if (upper === 'LEGAL') return 'Legal';
+  return 'A4';
+}
+
+function parsePageRangesForElectron(totalPages, rangeStr) {
+  const normalized = normalizePageRangeArg(totalPages, rangeStr);
+  if (!normalized) return undefined;
+  const ranges = [];
+  for (const part of normalized.split(',')) {
+    const dash = part.match(/^(\d+)-(\d+)$/);
+    if (dash) {
+      ranges.push({ from: parseInt(dash[1], 10) - 1, to: parseInt(dash[2], 10) - 1 });
+    } else if (/^\d+$/.test(part)) {
+      const idx = parseInt(part, 10) - 1;
+      ranges.push({ from: idx, to: idx });
+    }
+  }
+  return ranges.length > 0 ? ranges : undefined;
+}
 
 function runCmd(cmd, args, timeout = 8000) {
   return new Promise((resolve) => {
@@ -17,6 +66,125 @@ function runCmd(cmd, args, timeout = 8000) {
       });
     });
   });
+}
+
+async function printWithElectronWindow(filePath, ext, job, targetPrinter) {
+  let BrowserWindow;
+  try {
+    ({ BrowserWindow } = require('electron'));
+  } catch {
+    return { ok: false, note: 'Electron printing engine unavailable — click Open File to print manually.' };
+  }
+  if (!BrowserWindow) {
+    return { ok: false, note: 'Electron printing engine unavailable — click Open File to print manually.' };
+  }
+
+  const landscape = String(job.orientation || '').toUpperCase() === 'LANDSCAPE';
+  const copies = Math.max(1, Math.min(200, parseInt(job.copies, 10) || 1));
+  const color = String(job.mode || 'BW').toUpperCase() === 'COLOR';
+  const duplexMode = String(job.sides || '').toUpperCase() === 'TWO_SIDED' ? 'longEdge' : 'simplex';
+  const pageSize = mapPaperSize(job.paper_size);
+
+  let htmlContent = '';
+  if (IMAGE_EXTS.has(ext)) {
+    const imgUrl = pathToFileURL(filePath).href;
+    htmlContent = `<!DOCTYPE html><html><head><meta charset="utf-8"><style>
+      @page { size: ${pageSize} ${landscape ? 'landscape' : 'portrait'}; margin: 6mm; }
+      html, body { margin: 0; padding: 0; width: 100%; height: 100%; background: #fff; display: flex; align-items: center; justify-content: center; }
+      img { max-width: 100%; max-height: 100%; width: auto; height: auto; object-fit: contain; image-orientation: from-image; ${color ? '' : 'filter: grayscale(100%);'} }
+    </style></head><body><img src="${escapeHtml(imgUrl)}" alt="" /></body></html>`;
+  } else {
+    let text = '';
+    try {
+      text = fs.readFileSync(filePath, 'utf8');
+    } catch {
+      return { ok: false, note: 'Could not read text file — click Open File to print manually.' };
+    }
+    htmlContent = `<!DOCTYPE html><html><head><meta charset="utf-8"><style>
+      @page { size: ${pageSize} ${landscape ? 'landscape' : 'portrait'}; margin: 12mm; }
+      html, body { margin: 0; padding: 0; background: #fff; color: #000; }
+      pre { margin: 0; font-family: Consolas, "Courier New", monospace; font-size: 10.5pt; line-height: 1.4; white-space: pre-wrap; word-wrap: break-word; }
+    </style></head><body><pre>${escapeHtml(text)}</pre></body></html>`;
+  }
+
+  let win = null;
+  try {
+    win = new BrowserWindow({
+      show: false,
+      webPreferences: {
+        nodeIntegration: false,
+        contextIsolation: true,
+        sandbox: true,
+      },
+    });
+
+    await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('Timed out loading file for printing')), 12000);
+      win.webContents.once('did-finish-load', () => {
+        clearTimeout(timer);
+        resolve();
+      });
+      win.webContents.once('did-fail-load', (_evt, _code, desc) => {
+        clearTimeout(timer);
+        reject(new Error(desc || 'Failed to render file for printing'));
+      });
+      win.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(htmlContent)}`).catch((err) => {
+        clearTimeout(timer);
+        reject(err);
+      });
+    });
+
+    // Ensure images are completely decoded before printing
+    if (IMAGE_EXTS.has(ext)) {
+      await win.webContents.executeJavaScript(
+        'new Promise((r) => { const i = document.querySelector("img"); if (!i || i.complete) return r(); i.onload = r; i.onerror = r; setTimeout(r, 4000); })'
+      ).catch(() => {});
+    }
+
+    const printOpts = {
+      silent: true,
+      printBackground: true,
+      color,
+      copies,
+      landscape,
+      duplexMode,
+      pageSize,
+    };
+    if (targetPrinter) {
+      printOpts.deviceName = targetPrinter;
+    }
+    if (!IMAGE_EXTS.has(ext)) {
+      const pageRanges = parsePageRangesForElectron(job.total_pages || job.pages || 1, job.page_range);
+      if (pageRanges) printOpts.pageRanges = pageRanges;
+    }
+
+    const result = await new Promise((resolve) => {
+      const timer = setTimeout(() => resolve({ ok: false, reason: 'Printer timed out while spooling' }), 25000);
+      win.webContents.print(printOpts, (success, failureReason) => {
+        clearTimeout(timer);
+        resolve({ ok: Boolean(success), reason: failureReason || '' });
+      });
+    });
+
+    if (result.ok) {
+      return { ok: true, note: `Sent to ${targetPrinter || 'default Windows printer'}` };
+    }
+    return {
+      ok: false,
+      note: result.reason
+        ? `Printer error: ${result.reason} — click Open File to print manually.`
+        : 'Printer rejected job — click Open File to print manually.',
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      note: `${err.message || 'Could not auto-print'} — click Open File to print manually.`,
+    };
+  } finally {
+    if (win && !win.isDestroyed()) {
+      win.destroy();
+    }
+  }
 }
 
 class PrintManager {
@@ -34,11 +202,33 @@ class PrintManager {
 
   async listPrinters() {
     if (this.platform === 'win32') {
-      const ps = 'Get-Printer | Select-Object Name, PrinterStatus, Default | ConvertTo-Json -Compress';
+      const ps = 'Get-CimInstance -ClassName Win32_Printer | Select-Object Name, PrinterStatus, WorkOffline, Default | ConvertTo-Json -Compress';
       const res = await runCmd('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', ps], 9000);
       if (res.ok && res.stdout.trim()) {
         try {
           const parsed = JSON.parse(res.stdout.trim());
+          const arr = Array.isArray(parsed) ? parsed : [parsed];
+          this.printers = arr
+            .filter((p) => p && p.Name)
+            .map((p) => ({
+              name: String(p.Name),
+              status: p.WorkOffline
+                ? 'offline'
+                : (p.PrinterStatus === 3 || p.PrinterStatus === 0 || String(p.PrinterStatus).toLowerCase() === 'normal')
+                  ? 'ready'
+                  : (p.PrinterStatus === 4 ? 'printing' : String(p.PrinterStatus || 'ready')),
+              isDefault: Boolean(p.Default),
+            }));
+          return this.printers;
+        } catch {
+          // Fall through to Get-Printer
+        }
+      }
+      const fallbackPs = 'Get-Printer | Select-Object Name, PrinterStatus, Default | ConvertTo-Json -Compress';
+      const fbRes = await runCmd('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', fallbackPs], 9000);
+      if (fbRes.ok && fbRes.stdout.trim()) {
+        try {
+          const parsed = JSON.parse(fbRes.stdout.trim());
           const arr = Array.isArray(parsed) ? parsed : [parsed];
           this.printers = arr
             .filter((p) => p && p.Name)
@@ -226,26 +416,77 @@ class PrintManager {
     const rangeArg = normalizePageRangeArg(job.total_pages || job.pages || 1, job.page_range);
 
     if (this.platform === 'win32') {
-      // Windows Shell PrintTo cannot enforce custom page ranges silently — let the owner print exact pages via Open File.
-      if (rangeArg) {
+      const ext = path.extname(job.filename || filePath).toLowerCase();
+      if (this.printers.length === 0) {
+        await this.listPrinters().catch(() => {});
+      }
+      const defaultObj = this.printers.find((p) => p.isDefault) || this.printers[0] || null;
+      const resolvedPrinter = targetPrinter || (defaultObj ? defaultObj.name : '');
+
+      if (!resolvedPrinter) {
         return {
           ok: false,
-          note: `Custom page range (${rangeArg}) — click Open File and print pages ${rangeArg} manually.`,
+          note: 'No printer connected on Windows — connect a printer in Settings or click Open File to print manually.',
         };
       }
-      const safePath = filePath.replace(/'/g, "''");
-      const safePrinter = targetPrinter.replace(/'/g, "''");
-      const psCmd = safePrinter
-        ? `Start-Process -FilePath '${safePath}' -Verb PrintTo -ArgumentList '${safePrinter}' -WindowStyle Hidden`
-        : `Start-Process -FilePath '${safePath}' -Verb Print -WindowStyle Hidden`;
-      const res = await runCmd('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', psCmd], 15000);
-      if (res.ok) {
-        return { ok: true, note: `Sent to ${targetPrinter || 'default Windows printer'}` };
+
+      if (ext === '.doc' || ext === '.docx') {
+        return {
+          ok: false,
+          note: 'Word files (.doc/.docx) cannot print silently — click Open File to print from Word/LibreOffice.',
+        };
       }
-      return { ok: false, note: 'Could not auto-print this file type — click Open File to print manually.' };
+
+      // 1) PDFs: print silently via bundled SumatraPDF (pdf-to-printer) with full options
+      if (ext === '.pdf') {
+        try {
+          const pdfToPrinter = require('pdf-to-printer');
+          const sumatraPdfPath = resolveSumatraPdfPath();
+          const printOpts = {
+            printer: resolvedPrinter,
+            copies: Math.max(1, Math.min(200, parseInt(job.copies, 10) || 1)),
+            monochrome: String(job.mode || 'BW').toUpperCase() !== 'COLOR',
+            side: String(job.sides || '').toUpperCase() === 'TWO_SIDED' ? 'duplexlong' : 'simplex',
+            orientation: String(job.orientation || '').toUpperCase() === 'LANDSCAPE' ? 'landscape' : 'portrait',
+            paperSize: mapPaperSize(job.paper_size),
+            scale: 'fit',
+            silent: true,
+          };
+          if (rangeArg) printOpts.pages = rangeArg;
+          if (sumatraPdfPath) printOpts.sumatraPdfPath = sumatraPdfPath;
+          await pdfToPrinter.print(filePath, printOpts);
+          return { ok: true, note: `Sent to ${resolvedPrinter}${rangeArg ? ` (pages ${rangeArg})` : ''}` };
+        } catch (err) {
+          return {
+            ok: false,
+            note: `PDF auto-print failed (${err && err.message ? err.message : 'printer error'}) — click Open File to print manually.`,
+          };
+        }
+      }
+
+      // 2) Images & TXT: print natively via hidden Electron BrowserWindow (real spooler callback)
+      if (IMAGE_EXTS.has(ext) || ext === '.txt') {
+        return printWithElectronWindow(filePath, ext, job, resolvedPrinter);
+      }
+
+      return {
+        ok: false,
+        note: `Cannot auto-print ${ext || 'this file type'} silently — click Open File to print manually.`,
+      };
     }
 
     // macOS / Linux CUPS
+    const ext = path.extname(job.filename || filePath).toLowerCase();
+    if (ext === '.doc' || ext === '.docx') {
+      return {
+        ok: false,
+        note: 'Word files (.doc/.docx) cannot print silently — click Open File to print from Pages/Word/LibreOffice.',
+      };
+    }
+    if (ext === '.webp') {
+      return printWithElectronWindow(filePath, ext, job, targetPrinter);
+    }
+
     const args = [];
     if (targetPrinter) args.push('-d', targetPrinter);
     args.push('-n', String(Math.max(1, parseInt(job.copies, 10) || 1)));

@@ -229,7 +229,7 @@ class QrDropServer {
       }
       if (pathname === '/api/health') {
         const s = this.db.getSettings();
-        return this._sendJson(res, 200, { ok: true, shop_id: s.shop_id, version: '3.1.1' });
+        return this._sendJson(res, 200, { ok: true, shop_id: s.shop_id, version: '3.1.2' });
       }
       if (pathname === '/api/info') {
         const s = this.db.getSettings();
