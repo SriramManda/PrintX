@@ -301,6 +301,15 @@ class PrintXDatabase {
         created_at: "TEXT NOT NULL DEFAULT ''",
       });
     }
+
+    // Performance indexes for fast dashboards/reports over multi-year (10+ yr) local history
+    this.db.run(`
+      CREATE INDEX IF NOT EXISTS idx_print_jobs_ts ON print_jobs(timestamp);
+      CREATE INDEX IF NOT EXISTS idx_print_jobs_source_key ON print_jobs(source_job_key);
+      CREATE INDEX IF NOT EXISTS idx_service_records_ts ON service_records(timestamp);
+      CREATE INDEX IF NOT EXISTS idx_qr_jobs_created ON qr_jobs(created_at);
+      CREATE INDEX IF NOT EXISTS idx_qr_jobs_status ON qr_jobs(status);
+    `);
   }
 
   _ensureColumns(table, cols) {

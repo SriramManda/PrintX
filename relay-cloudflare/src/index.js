@@ -57,10 +57,19 @@ function extOf(name) {
 function detectPages(bytes, ext) {
   if (ext === ".pdf") {
     const sample = new TextDecoder("latin1").decode(bytes.subarray(0, Math.min(bytes.length, 10 * 1024 * 1024)));
+    // Prefer /Count inside /Pages dictionary (matches desktop pageCounter.js)
+    const counts = [];
+    for (const m of sample.matchAll(/\/Type\s*\/Pages\b[\s\S]{0,6000}?\/Count\s+(\d+)/g)) {
+      const n = parseInt(m[1], 10);
+      if (n > 0 && n < 50000) counts.push(n);
+    }
+    for (const m of sample.matchAll(/\/Count\s+(\d+)\s*[\s\S]{0,6000}?\/Type\s*\/Pages\b/g)) {
+      const n = parseInt(m[1], 10);
+      if (n > 0 && n < 50000) counts.push(n);
+    }
+    if (counts.length > 0) return [Math.max(...counts), true];
     const matches = sample.match(/\/Type\s*\/Page(?!\s*s)\b/g);
     if (matches && matches.length > 0) return [matches.length, true];
-    const counts = [...sample.matchAll(/\/Count\s+(\d+)/g)].map(m => parseInt(m[1], 10)).filter(n => n > 0);
-    if (counts.length > 0) return [Math.max(...counts), true];
     return [1, false];
   }
   if (ext === ".txt") {
@@ -159,7 +168,7 @@ const SCAN_HTML = `<!DOCTYPE html>
         <label class="drop" id="dz"><input type="file" id="file" accept=".pdf,.doc,.docx,.png,.jpg,.jpeg,.webp,.txt" required><strong id="flabel">Tap to choose PDF, DOC/DOCX, Photo, or Text</strong><div style="font-size:11px;color:var(--muted);margin-top:4px" id="fsub">Sent securely to shop printer</div></label>
         <div class="row">
           <div class="field"><label>Copies</label><input type="number" id="copies" min="1" max="200" value="1"></div>
-          <div class="field"><label>Pages (auto for PDF/TXT)</label><input type="number" id="pages" min="1" max="999" value="1"></div>
+          <div class="field"><label>Pages (auto for PDF/TXT)</label><input type="number" id="pages" min="1" max="9999" value="1"></div>
         </div>
         <div class="row">
           <div class="field"><label>Color Mode</label><div class="seg"><button type="button" class="active" data-mode="BW">B&amp;W</button><button type="button" data-mode="COLOR">Color</button></div></div>
@@ -319,6 +328,15 @@ export default {
            settings_json = excluded.settings_json,
            last_seen = excluded.last_seen;`
       ).bind(shopId, khash, shopName, JSON.stringify(settings), nowStamp()).run();
+      // Periodic lightweight retention cleanup (runs at most every ~5 min per shop on register):
+      // 1) Remove unpulled file chunks older than 24h so abandoned uploads never bloat D1.
+      // 2) Remove pulled relay job metadata older than 7 days for 10-year 24/7 operation.
+      const dayAgo = new Date(Date.now() - 24 * 3600 * 1000).toISOString().replace("T", " ").slice(0, 19);
+      const weekAgo = new Date(Date.now() - 7 * 24 * 3600 * 1000).toISOString().replace("T", " ").slice(0, 19);
+      await env.DB.batch([
+        env.DB.prepare("DELETE FROM job_chunks WHERE job_id IN (SELECT id FROM relay_jobs WHERE shop_id = ? AND created_at < ?);").bind(shopId, dayAgo),
+        env.DB.prepare("DELETE FROM relay_jobs WHERE shop_id = ? AND pulled = 1 AND created_at < ?;").bind(shopId, weekAgo),
+      ]).catch(() => {});
       return json(200, { ok: true, shop_id: shopId });
     }
 
@@ -394,15 +412,19 @@ export default {
       }
 
       const srow = await env.DB.prepare(
-        "SELECT settings_json, next_token FROM shops WHERE shop_id = ?;"
+        "SELECT settings_json FROM shops WHERE shop_id = ?;"
       ).bind(shopId).first();
       if (!srow) return json(404, { error: "Shop QR not found." });
 
       const settings = JSON.parse(srow.settings_json);
-      const tokenNum = Number(srow.next_token || 101);
-      await env.DB.prepare("UPDATE shops SET next_token = ? WHERE shop_id = ?;").bind(tokenNum + 1, shopId).run();
+      // Atomic token increment avoids collisions under concurrent burst uploads (20+ at once)
+      const tokRow = await env.DB.prepare(
+        "UPDATE shops SET next_token = next_token + 1 WHERE shop_id = ? RETURNING next_token;"
+      ).bind(shopId).first();
+      const tokenNum = tokRow && Number(tokRow.next_token) > 1 ? Number(tokRow.next_token) - 1 : 101;
 
-      const jobId = String(Date.now());
+      const rand = crypto.randomUUID().replace(/-/g, "").slice(0, 8);
+      const jobId = `${Date.now()}_${rand}`;
       const storedName = `${jobId}${ext}`;
       const storageKind = env.BUCKET ? "r2" : "d1";
 

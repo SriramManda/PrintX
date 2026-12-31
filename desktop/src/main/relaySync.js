@@ -82,8 +82,8 @@ class RelaySyncClient {
     this.timer = null;
     this.syncing = false;
     this.stopped = false;
-    this.baseIntervalMs = 10000;
-    this.currentIntervalMs = 10000;
+    this.baseIntervalMs = 20000;
+    this.currentIntervalMs = 20000;
     this.maxBackoffMs = 60000;
     this.consecutiveErrors = 0;
     this.lastRegisteredAt = 0;
@@ -118,12 +118,12 @@ class RelaySyncClient {
     if (this.timer.unref) this.timer.unref();
   }
 
-  start(intervalMs = 10000) {
+  start(intervalMs = 20000) {
     this.stopped = false;
     this.baseIntervalMs = Math.max(5000, intervalMs);
     this.currentIntervalMs = this.baseIntervalMs;
     if (this.timer) return;
-    // Register & pull shortly after app start, then poll at 10s (backoff up to 60s on errors)
+    // Register & pull shortly after app start, then poll at 20s (keeps 15+ 24/7 shops under 100k req/day free tier)
     this._scheduleNext(1200);
   }
 

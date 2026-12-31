@@ -660,7 +660,7 @@ class PrintManager {
     args.push(filePath);
 
     const res = await new Promise((resolve) => {
-      const child = execFile('lp', args, { timeout: 15000, windowsHide: true, maxBuffer: 2 * 1024 * 1024 }, (err, stdout, stderr) => {
+      const child = execFile('lp', args, { timeout: 60000, windowsHide: true, maxBuffer: 2 * 1024 * 1024 }, (err, stdout, stderr) => {
         resolve({
           ok: !err,
           stdout: String(stdout || ''),

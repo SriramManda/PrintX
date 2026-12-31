@@ -210,7 +210,7 @@ async function bootstrapServices() {
     onStatusChange: (status) => sendToRenderer('relay:status', status),
     shouldAutoPrint: canAutoPrint,
   });
-  relayClient.start(10000);
+  relayClient.start(20000);
 }
 
 function registerIpc() {
