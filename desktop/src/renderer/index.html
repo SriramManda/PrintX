@@ -210,9 +210,28 @@
           </div>
 
           <div class="panel qr-queue-panel">
-            <div class="panel-head">
-              <h2>Incoming Customer Jobs</h2>
-              <span class="mono small muted" id="qr-job-count">0 jobs</span>
+            <div class="panel-head queue-panel-head">
+              <div>
+                <h2>Incoming Customer Jobs</h2>
+                <span class="mono small muted" id="qr-job-count">0 jobs</span>
+              </div>
+              <div class="queue-toolbar">
+                <span class="badge" id="queue-status-badge">QUEUE IDLE</span>
+                <button class="btn btn-ghost btn-sm" id="btn-queue-pause" type="button">Pause Queue</button>
+              </div>
+            </div>
+            <div id="queue-active-banner" class="queue-active-banner" style="display:none;">
+              <div class="queue-active-info">
+                <span class="dot blue"></span>
+                <div>
+                  <strong id="queue-active-title">Printing…</strong>
+                  <div class="small muted" id="queue-active-sub">Sending to printer</div>
+                </div>
+              </div>
+              <div class="queue-active-actions">
+                <span class="mono queue-timer" id="queue-active-timer">0:00</span>
+                <button class="btn btn-outline-danger btn-sm" id="btn-queue-stop-active" type="button">Stop Print</button>
+              </div>
             </div>
             <div id="qr-jobs-list" class="qr-jobs-list">
               <div class="empty-box">

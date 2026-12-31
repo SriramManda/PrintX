@@ -20,12 +20,84 @@ const state = {
   qrInfo: null,
   printers: [],
   printerSession: { granted: false, printer: '', grantedAt: '' },
+  queueState: { paused: false, active: null, pending: [] },
   activeModalJob: null,
   modalPayMethod: 'UPI',
 };
 
 let sharedAudioCtx = null;
 let logSearchTimer = null;
+let queueTicker = null;
+
+function formatElapsed(ms) {
+  const totalSec = Math.max(0, Math.floor((Number(ms) || 0) / 1000));
+  const mins = Math.floor(totalSec / 60);
+  const secs = totalSec % 60;
+  return `${mins}:${String(secs).padStart(2, '0')}`;
+}
+
+function syncQueueTicker() {
+  const hasActive = Boolean(state.queueState && state.queueState.active && state.queueState.active.startedAt);
+  if (hasActive && !queueTicker) {
+    queueTicker = setInterval(() => {
+      if (!state.queueState || !state.queueState.active) {
+        clearInterval(queueTicker);
+        queueTicker = null;
+        return;
+      }
+      const elapsed = formatElapsed(Date.now() - state.queueState.active.startedAt);
+      if ($('queue-active-timer')) $('queue-active-timer').textContent = elapsed;
+      if ($('queue-status-badge')) $('queue-status-badge').textContent = `PRINTING · ${elapsed}`;
+      const cardTimer = document.querySelector(`[data-job-timer="${CSS.escape(String(state.queueState.active.jobId))}"]`);
+      if (cardTimer) cardTimer.textContent = `· ${elapsed}`;
+    }, 1000);
+  } else if (!hasActive && queueTicker) {
+    clearInterval(queueTicker);
+    queueTicker = null;
+  }
+}
+
+function updateQueueUI(qs) {
+  state.queueState = qs || { paused: false, active: null, pending: [] };
+  const active = state.queueState.active;
+  const paused = Boolean(state.queueState.paused);
+  const pendingCount = Array.isArray(state.queueState.pending) ? state.queueState.pending.length : 0;
+
+  if ($('queue-status-badge')) {
+    if (active) {
+      const elapsed = formatElapsed(Date.now() - active.startedAt);
+      $('queue-status-badge').className = 'badge blue';
+      $('queue-status-badge').textContent = `PRINTING · ${elapsed}`;
+    } else if (paused) {
+      $('queue-status-badge').className = 'badge amber';
+      $('queue-status-badge').textContent = pendingCount ? `PAUSED (${pendingCount})` : 'PAUSED';
+    } else if (pendingCount > 0) {
+      $('queue-status-badge').className = 'badge blue';
+      $('queue-status-badge').textContent = `${pendingCount} QUEUED`;
+    } else {
+      $('queue-status-badge').className = 'badge';
+      $('queue-status-badge').textContent = 'QUEUE IDLE';
+    }
+  }
+
+  if ($('btn-queue-pause')) {
+    $('btn-queue-pause').textContent = paused ? 'Resume Queue' : 'Pause Queue';
+    $('btn-queue-pause').className = paused ? 'btn btn-primary btn-sm' : 'btn btn-ghost btn-sm';
+  }
+
+  if ($('queue-active-banner')) {
+    if (active) {
+      $('queue-active-banner').style.display = 'flex';
+      $('queue-active-title').textContent = `${active.token} · ${active.filename}`;
+      $('queue-active-sub').textContent = `Printing on ${active.printerName || 'default printer'}${pendingCount ? ` · ${pendingCount} waiting next` : ''}`;
+      $('queue-active-timer').textContent = formatElapsed(Date.now() - active.startedAt);
+    } else {
+      $('queue-active-banner').style.display = 'none';
+    }
+  }
+
+  syncQueueTicker();
+}
 
 const VIEW_META = {
   dashboard: { title: 'Overview.', sub: "Today's revenue, live printers, and recent counter activity." },
@@ -263,14 +335,26 @@ function renderQrJobs(jobs) {
     return;
   }
 
+  const pendingMap = new Map();
+  const pendingList = Array.isArray(state.queueState?.pending) ? state.queueState.pending : [];
+  pendingList.forEach((p, idx) => pendingMap.set(String(p.jobId), { position: idx + 1, total: pendingList.length }));
+  const activeJobId = state.queueState?.active ? String(state.queueState.active.jobId) : '';
+
   list.innerHTML = jobs.map((j) => {
+    const jid = String(j.id);
+    const qMeta = pendingMap.get(jid);
+    const isActivePrinting = activeJobId === jid || j.status === 'printing';
+    const liveElapsed = isActivePrinting && state.queueState?.active && activeJobId === jid
+      ? formatElapsed(Date.now() - state.queueState.active.startedAt)
+      : '';
+
     const statusBadge = {
       awaiting_approval: '<span class="badge amber">APPROVAL NEEDED</span>',
-      queued: '<span class="badge blue">QUEUED</span>',
-      printing: '<span class="badge blue">PRINTING</span>',
+      queued: `<span class="badge blue">QUEUED${qMeta ? ` #${qMeta.position}` : ''}</span>`,
+      printing: `<span class="badge blue">PRINTING <span data-job-timer="${esc(jid)}">${liveElapsed ? `· ${liveElapsed}` : ''}</span></span>`,
       printed: '<span class="badge green">PRINTED</span>',
       ready_manual: '<span class="badge amber">PRINT MANUALLY</span>',
-      cancelled: '<span class="badge red">DECLINED</span>',
+      cancelled: '<span class="badge red">CANCELLED</span>',
       error: '<span class="badge red">ERROR</span>',
     }[j.status] || `<span class="badge">${esc(j.status)}</span>`;
 
@@ -282,6 +366,7 @@ function renderQrJobs(jobs) {
       <div class="qr-job-card ${esc(j.status)}">
         <div class="qr-job-top">
           <div>
+            ${qMeta ? `<span class="queue-pos-badge">#${qMeta.position}</span>` : ''}
             <span class="qr-token">${esc(j.token)}</span>
             ${originBadge}
             ${statusBadge}
@@ -303,6 +388,10 @@ function renderQrJobs(jobs) {
         </div>
         <div class="qr-job-actions">
           ${j.status === 'awaiting_approval' ? `<button class="btn btn-primary btn-sm" data-act="review" data-id="${esc(j.id)}">Approve &amp; Print</button>` : ''}
+          ${qMeta && qMeta.position > 1 ? `<button class="btn btn-ghost btn-sm" data-act="q-top" data-id="${esc(j.id)}" title="Print Next">Print Next</button>` : ''}
+          ${qMeta && qMeta.position > 1 ? `<button class="btn btn-ghost btn-sm" data-act="q-up" data-id="${esc(j.id)}" title="Move Up">↑</button>` : ''}
+          ${qMeta && qMeta.position < qMeta.total ? `<button class="btn btn-ghost btn-sm" data-act="q-down" data-id="${esc(j.id)}" title="Move Down">↓</button>` : ''}
+          ${(isActivePrinting || qMeta) ? `<button class="btn btn-outline-danger btn-sm" data-act="q-stop" data-id="${esc(j.id)}">${isActivePrinting ? 'Stop Print' : 'Cancel'}</button>` : ''}
           <button class="btn btn-ghost btn-sm" data-act="open" data-id="${esc(j.id)}">Open File</button>
           ${j.status === 'awaiting_approval' ? `<button class="btn btn-outline-danger btn-sm" data-act="decline" data-id="${esc(j.id)}">Decline</button>` : ''}
           <span class="small muted" style="align-self:center; margin-left:auto;">${esc(j.dispatch_note)}</span>
@@ -317,6 +406,26 @@ function renderQrJobs(jobs) {
       const job = jobs.find((x) => x.id === id);
       if (!job) return;
       if (btn.dataset.act === 'review') openApprovalModal(job);
+      if (btn.dataset.act === 'q-top') {
+        updateQueueUI(await window.printx.reorderQueue(id, 'top'));
+        renderQrJobs(state.qrInfo?.jobs || jobs);
+        toast(`Moved ${job.token} to print next`);
+      }
+      if (btn.dataset.act === 'q-up') {
+        updateQueueUI(await window.printx.reorderQueue(id, 'up'));
+        renderQrJobs(state.qrInfo?.jobs || jobs);
+      }
+      if (btn.dataset.act === 'q-down') {
+        updateQueueUI(await window.printx.reorderQueue(id, 'down'));
+        renderQrJobs(state.qrInfo?.jobs || jobs);
+      }
+      if (btn.dataset.act === 'q-stop') {
+        const res = await window.printx.stopQueueJob(id);
+        if (res.queueState) updateQueueUI(res.queueState);
+        toast(res.ok ? `Stopped ${job.token}` : (res.error || 'Could not stop job.'));
+        loadQrView();
+        loadDashboard();
+      }
       if (btn.dataset.act === 'open') {
         const res = await window.printx.openQrFile(id);
         if (!res.ok) toast(res.error || 'Could not open file.');
@@ -333,6 +442,7 @@ function renderQrJobs(jobs) {
 async function loadQrView() {
   state.qrInfo = await window.printx.getQrInfo();
   if (state.qrInfo.settings) state.settings = state.qrInfo.settings;
+  updateQueueUI(state.qrInfo.queueState);
   renderQrDisplay();
   renderQrJobs(state.qrInfo.jobs || []);
   updateRelayIndicator(state.qrInfo.relayStatus);
@@ -602,6 +712,24 @@ $('btn-sync-relay').addEventListener('click', async () => {
   toast(st.state === 'connected' ? '4G/5G Relay synced' : `Relay: ${st.lastError || st.state}`);
 });
 
+$('btn-queue-pause').addEventListener('click', async () => {
+  const wantPause = !Boolean(state.queueState?.paused);
+  const nextState = await window.printx.setQueuePaused(wantPause);
+  updateQueueUI(nextState);
+  toast(wantPause ? 'Queue paused — active job will finish, next jobs wait' : 'Queue resumed');
+  if (state.view === 'qr') renderQrJobs(state.qrInfo?.jobs || []);
+});
+
+$('btn-queue-stop-active').addEventListener('click', async () => {
+  const active = state.queueState?.active;
+  if (!active) return;
+  const res = await window.printx.stopQueueJob(active.jobId);
+  if (res.queueState) updateQueueUI(res.queueState);
+  toast(res.ok ? `Stopped ${active.token}` : (res.error || 'Could not stop print.'));
+  loadQrView();
+  loadDashboard();
+});
+
 $('btn-printer-access').addEventListener('click', async () => {
   const grant = !state.printerSession.granted;
   const res = await window.printx.setPrinterSession({ granted: grant });
@@ -799,6 +927,13 @@ window.printx.onEvent('print:detected', (job) => {
 
 window.printx.onEvent('relay:status', (status) => {
   updateRelayIndicator(status);
+});
+
+window.printx.onEvent('queue:updated', (qs) => {
+  updateQueueUI(qs);
+  if (state.view === 'qr' && state.qrInfo) {
+    renderQrJobs(state.qrInfo.jobs || []);
+  }
 });
 
 // Boot

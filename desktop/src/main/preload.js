@@ -35,6 +35,10 @@ contextBridge.exposeInMainWorld('printx', {
   listQrJobs: () => ipcRenderer.invoke('qr:jobs'),
   approveQrJob: (id, opts) => ipcRenderer.invoke('qr:approve', id, opts),
   rejectQrJob: (id, reason) => ipcRenderer.invoke('qr:reject', id, reason),
+  getQueueState: () => ipcRenderer.invoke('queue:state'),
+  setQueuePaused: (paused) => ipcRenderer.invoke('queue:pause', paused),
+  reorderQueue: (id, direction) => ipcRenderer.invoke('queue:reorder', id, direction),
+  stopQueueJob: (id) => ipcRenderer.invoke('queue:stop', id),
   openQrFile: (id) => ipcRenderer.invoke('qr:openFile', id),
   saveQrPng: (url, label) => ipcRenderer.invoke('qr:savePng', url, label),
   syncRelayNow: () => ipcRenderer.invoke('relay:syncNow'),
@@ -57,6 +61,7 @@ contextBridge.exposeInMainWorld('printx', {
       'print:detected',
       'relay:status',
       'printer:session',
+      'queue:updated',
     ]);
     if (!allowed.has(channel)) return () => {};
     const listener = (_evt, payload) => handler(payload);

@@ -139,10 +139,16 @@ async function bootstrapServices() {
   db = new PrintXDatabase(dbPath);
   await db.init();
 
-  printerManager = new PrintManager(db, (newJob) => {
-    sendToRenderer('print:detected', newJob);
-    showOsNotification('New Print Detected', `${newJob.document_name} (${newJob.pages} pg) — ${newJob.printer_name}`);
-  });
+  printerManager = new PrintManager(
+    db,
+    (newJob) => {
+      sendToRenderer('print:detected', newJob);
+      showOsNotification('New Print Detected', `${newJob.document_name} (${newJob.pages} pg) — ${newJob.printer_name}`);
+    },
+    (queueState) => {
+      sendToRenderer('queue:updated', queueState);
+    }
+  );
   printerManager.startMonitoring(5000);
   printerManager.listPrinters().catch(() => {});
 
@@ -292,6 +298,7 @@ function registerIpc() {
       wifiQrDataUrl,
       relayQrDataUrl,
       printerSession: getPrinterSession(),
+      queueState: printerManager.getQueueState(),
       settings: db.getSettings(),
       relayStatus: relayClient.getStatus(),
       jobs: db.listQrJobs(100),
@@ -299,6 +306,28 @@ function registerIpc() {
   });
 
   ipcMain.handle('qr:jobs', () => db.listQrJobs(100));
+
+  ipcMain.handle('queue:state', () => printerManager.getQueueState());
+  ipcMain.handle('queue:pause', (_evt, paused) => printerManager.setPaused(Boolean(paused)));
+  ipcMain.handle('queue:reorder', (_evt, id, direction) => printerManager.reorderQueue(id, direction));
+  ipcMain.handle('queue:stop', async (_evt, id) => {
+    const res = await printerManager.stopJob(id);
+    if (res.ok) {
+      const updated = db.getQrJob(id);
+      if (updated) {
+        sendToRenderer('qr:job-updated', updated);
+        if (String(id).startsWith('relay_')) {
+          const relayJobId = String(id).replace(/^relay_/, '');
+          relayClient.ackJob(relayJobId, {
+            status: 'cancelled',
+            payment_status: updated.payment_status,
+            dispatch_note: updated.dispatch_note,
+          }).catch(() => {});
+        }
+      }
+    }
+    return res;
+  });
 
   ipcMain.handle('qr:approve', async (_evt, id, opts = {}) => {
     if (opts.grantSession) {

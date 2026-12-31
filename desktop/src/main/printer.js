@@ -188,16 +188,135 @@ async function printWithElectronWindow(filePath, ext, job, targetPrinter) {
 }
 
 class PrintManager {
-  constructor(db, onJobDetected) {
+  constructor(db, onJobDetected, onQueueChange) {
     this.db = db;
     this.onJobDetected = typeof onJobDetected === 'function' ? onJobDetected : () => {};
+    this.onQueueChange = typeof onQueueChange === 'function' ? onQueueChange : () => {};
     this.printers = [];
     this.seenKeys = new Set();
     this.pollTimer = null;
     this.polling = false;
     this.queue = [];
     this.processingQueue = false;
+    this.paused = false;
+    this.activeItem = null;
     this.platform = process.platform;
+  }
+
+  getQueueState() {
+    const active = this.activeItem
+      ? {
+          jobId: this.activeItem.job.id,
+          token: this.activeItem.job.token,
+          filename: this.activeItem.job.filename,
+          printerName: this.activeItem.printerName || '',
+          startedAt: this.activeItem.startedAt,
+          elapsedMs: Math.max(0, Date.now() - this.activeItem.startedAt),
+        }
+      : null;
+
+    return {
+      paused: this.paused,
+      active,
+      pending: this.queue.map((item, idx) => ({
+        position: idx + 1,
+        jobId: item.job.id,
+        token: item.job.token,
+        filename: item.job.filename,
+        pages: item.job.pages,
+        copies: item.job.copies,
+        mode: item.job.mode,
+        printerName: item.printerName || '',
+        enqueuedAt: item.enqueuedAt || Date.now(),
+      })),
+    };
+  }
+
+  _emitQueueChange() {
+    try {
+      this.onQueueChange(this.getQueueState());
+    } catch {
+      // Ignore listener errors
+    }
+  }
+
+  setPaused(paused) {
+    this.paused = Boolean(paused);
+    this._emitQueueChange();
+    if (!this.paused) {
+      this._drainQueue();
+    }
+    return this.getQueueState();
+  }
+
+  reorderQueue(jobId, direction) {
+    const id = String(jobId);
+    const idx = this.queue.findIndex((item) => String(item.job.id) === id);
+    if (idx === -1) return this.getQueueState();
+
+    if (direction === 'up' && idx > 0) {
+      const [item] = this.queue.splice(idx, 1);
+      this.queue.splice(idx - 1, 0, item);
+    } else if (direction === 'down' && idx < this.queue.length - 1) {
+      const [item] = this.queue.splice(idx, 1);
+      this.queue.splice(idx + 1, 0, item);
+    } else if (direction === 'top' && idx > 0) {
+      const [item] = this.queue.splice(idx, 1);
+      this.queue.unshift(item);
+    }
+    this._emitQueueChange();
+    return this.getQueueState();
+  }
+
+  async stopJob(jobId) {
+    const id = String(jobId);
+
+    // 1) If still waiting in queue, remove immediately before printing starts
+    const qIdx = this.queue.findIndex((item) => String(item.job.id) === id);
+    if (qIdx !== -1) {
+      const [removed] = this.queue.splice(qIdx, 1);
+      const note = 'Cancelled from queue by owner';
+      this.db.updateQrJobStatus(removed.job.id, 'cancelled', note);
+      if (removed.onStatus) removed.onStatus('cancelled', note);
+      this._emitQueueChange();
+      return { ok: true, stopped: 'queued', jobId: removed.job.id, queueState: this.getQueueState() };
+    }
+
+    // 2) If currently printing, kill active process and cancel in OS spooler
+    if (this.activeItem && String(this.activeItem.job.id) === id) {
+      const item = this.activeItem;
+      item.cancelled = true;
+      const elapsedSec = Math.max(1, Math.round((Date.now() - item.startedAt) / 1000));
+
+      if (typeof item.cancelFn === 'function') {
+        try {
+          item.cancelFn();
+        } catch {
+          // Best effort
+        }
+      }
+
+      if (this.platform === 'win32') {
+        // Best-effort: terminate bundled SumatraPDF and remove matching job from Windows print spooler
+        await runCmd('taskkill', ['/IM', 'SumatraPDF-3.4.6-32.exe', '/F', '/T'], 4000);
+        const safeToken = String(item.job.token || '').replace(/'/g, "''");
+        const safeFile = path.basename(String(item.job.filename || '')).replace(/'/g, "''");
+        if (safeToken || safeFile) {
+          const psCancel = `Get-Printer | ForEach-Object { Get-PrintJob -PrinterName $_.Name -ErrorAction SilentlyContinue } | Where-Object { ($_.DocumentName -like '*${safeToken}*') -or ($_.DocumentName -like '*${safeFile}*') } | Remove-PrintJob -ErrorAction SilentlyContinue`;
+          await runCmd('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', psCancel], 6000);
+        }
+      } else if (item.cupsRequestId) {
+        await runCmd('cancel', [item.cupsRequestId], 5000);
+      }
+
+      const note = `Stopped by owner after ${elapsedSec}s`;
+      this.db.updateQrJobStatus(item.job.id, 'cancelled', note);
+      if (item.onStatus) item.onStatus('cancelled', note);
+      this._emitQueueChange();
+      return { ok: true, stopped: 'active', jobId: item.job.id, queueState: this.getQueueState() };
+    }
+
+    return { ok: false, error: 'Job is not currently queued or printing.', queueState: this.getQueueState() };
   }
 
   async listPrinters() {
@@ -377,40 +496,72 @@ class PrintManager {
   }
 
   enqueueQrPrint(job, filePath, printerName, onStatus) {
-    this.queue.push({ job, filePath, printerName, onStatus });
+    // Avoid double-enqueueing the same job ID
+    if (
+      (this.activeItem && String(this.activeItem.job.id) === String(job.id)) ||
+      this.queue.some((q) => String(q.job.id) === String(job.id))
+    ) {
+      return this.getQueueState();
+    }
+    this.queue.push({ job, filePath, printerName, onStatus, enqueuedAt: Date.now() });
+    this.db.updateQrJobStatus(job.id, 'queued', this.paused ? 'Paused in queue' : 'Queued for printer');
+    if (onStatus) onStatus('queued', this.paused ? 'Paused in queue' : 'Queued for printer');
+    this._emitQueueChange();
     this._drainQueue();
+    return this.getQueueState();
   }
 
   async _drainQueue() {
     if (this.processingQueue) return;
     this.processingQueue = true;
     try {
-      while (this.queue.length > 0) {
+      while (this.queue.length > 0 && !this.paused) {
         const item = this.queue.shift();
         const { job, filePath, printerName, onStatus } = item;
         if (!filePath || !fs.existsSync(filePath)) {
           this.db.updateQrJobStatus(job.id, 'error', 'Uploaded file missing on disk');
           if (onStatus) onStatus('error', 'Uploaded file missing on disk');
+          this._emitQueueChange();
           continue;
         }
+
+        item.startedAt = Date.now();
+        item.cancelled = false;
+        item.cancelFn = null;
+        item.cupsRequestId = null;
+        this.activeItem = item;
+
         this.db.updateQrJobStatus(job.id, 'printing', 'Sending to printer...');
         if (onStatus) onStatus('printing', 'Sending to printer...');
+        this._emitQueueChange();
 
-        const result = await this.dispatchFileToPrinter(filePath, job, printerName);
+        const result = await this.dispatchFileToPrinter(filePath, job, printerName, item);
+        const elapsedSec = Math.max(1, Math.round((Date.now() - item.startedAt) / 1000));
+        this.activeItem = null;
+
+        if (item.cancelled) {
+          this._emitQueueChange();
+          continue;
+        }
+
         if (result.ok) {
-          this.db.updateQrJobStatus(job.id, 'printed', result.note);
-          if (onStatus) onStatus('printed', result.note);
+          const noteWithTime = `${result.note} · ${elapsedSec}s`;
+          this.db.updateQrJobStatus(job.id, 'printed', noteWithTime);
+          if (onStatus) onStatus('printed', noteWithTime);
         } else {
           this.db.updateQrJobStatus(job.id, 'ready_manual', result.note);
           if (onStatus) onStatus('ready_manual', result.note);
         }
+        this._emitQueueChange();
       }
     } finally {
+      this.activeItem = null;
       this.processingQueue = false;
+      this._emitQueueChange();
     }
   }
 
-  async dispatchFileToPrinter(filePath, job, preferredPrinter) {
+  async dispatchFileToPrinter(filePath, job, preferredPrinter, activeItem = null) {
     const settings = this.db.getSettings();
     const targetPrinter = preferredPrinter || settings.default_printer || '';
     const rangeArg = normalizePageRangeArg(job.total_pages || job.pages || 1, job.page_range);
@@ -508,10 +659,29 @@ class PrintManager {
     args.push('-o', job.mode === 'COLOR' ? 'ColorModel=RGB' : 'ColorModel=Gray');
     args.push(filePath);
 
-    const res = await runCmd('lp', args, 15000);
+    const res = await new Promise((resolve) => {
+      const child = execFile('lp', args, { timeout: 15000, windowsHide: true, maxBuffer: 2 * 1024 * 1024 }, (err, stdout, stderr) => {
+        resolve({
+          ok: !err,
+          stdout: String(stdout || ''),
+          stderr: String(stderr || ''),
+          error: err,
+        });
+      });
+      if (activeItem) {
+        activeItem.cancelFn = () => {
+          try {
+            child.kill('SIGTERM');
+          } catch {
+            // Ignore kill error
+          }
+        };
+      }
+    });
     if (res.ok) {
       const match = res.stdout.match(/request id is (\S+)/i);
       if (match) {
+        if (activeItem) activeItem.cupsRequestId = match[1];
         this.db.mapCupsJobToQr(match[1], job.token);
         this.seenKeys.add(match[1]);
       }
