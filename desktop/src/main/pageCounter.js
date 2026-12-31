@@ -37,13 +37,19 @@ function countPdfPages(filePath) {
   // Latin-1 preserves raw byte indices cleanly for PDF structure markers
   const text = buf.toString('latin1');
 
-  // Prefer /Count inside /Pages dictionary (usually highest accurate count)
-  const countMatches = [...text.matchAll(/\/Type\s*\/Pages\b[\s\S]{0,400}?\/Count\s+(\d+)/g)];
-  if (countMatches.length > 0) {
-    const counts = countMatches.map((m) => parseInt(m[1], 10)).filter((n) => n > 0 && n < 50000);
-    if (counts.length > 0) {
-      return { pages: Math.max(...counts), autoDetected: true };
-    }
+  // Prefer /Count inside /Pages dictionary — allow wide window for 100+ page /Kids arrays
+  // and handle both key orders: (/Type /Pages ... /Count N) and (/Count N ... /Type /Pages)
+  const counts = [];
+  for (const m of text.matchAll(/\/Type\s*\/Pages\b[\s\S]{0,6000}?\/Count\s+(\d+)/g)) {
+    const n = parseInt(m[1], 10);
+    if (n > 0 && n < 50000) counts.push(n);
+  }
+  for (const m of text.matchAll(/\/Count\s+(\d+)\s*[\s\S]{0,6000}?\/Type\s*\/Pages\b/g)) {
+    const n = parseInt(m[1], 10);
+    if (n > 0 && n < 50000) counts.push(n);
+  }
+  if (counts.length > 0) {
+    return { pages: Math.max(...counts), autoDetected: true };
   }
 
   // Fallback: count leaf /Type /Page objects (exclude /Pages)

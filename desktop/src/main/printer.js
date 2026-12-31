@@ -4,6 +4,7 @@ const { execFile } = require('child_process');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const { normalizePageRangeArg } = require('./billing');
 
 function runCmd(cmd, args, timeout = 8000) {
   return new Promise((resolve) => {
@@ -222,8 +223,16 @@ class PrintManager {
   async dispatchFileToPrinter(filePath, job, preferredPrinter) {
     const settings = this.db.getSettings();
     const targetPrinter = preferredPrinter || settings.default_printer || '';
+    const rangeArg = normalizePageRangeArg(job.total_pages || job.pages || 1, job.page_range);
 
     if (this.platform === 'win32') {
+      // Windows Shell PrintTo cannot enforce custom page ranges silently — let the owner print exact pages via Open File.
+      if (rangeArg) {
+        return {
+          ok: false,
+          note: `Custom page range (${rangeArg}) — click Open File and print pages ${rangeArg} manually.`,
+        };
+      }
       const safePath = filePath.replace(/'/g, "''");
       const safePrinter = targetPrinter.replace(/'/g, "''");
       const psCmd = safePrinter
@@ -241,6 +250,9 @@ class PrintManager {
     if (targetPrinter) args.push('-d', targetPrinter);
     args.push('-n', String(Math.max(1, parseInt(job.copies, 10) || 1)));
     args.push('-t', `${job.token} ${path.basename(job.filename || filePath)}`);
+    if (rangeArg) {
+      args.push('-o', `page-ranges=${rangeArg}`);
+    }
     if (job.sides === 'TWO_SIDED') {
       args.push('-o', 'sides=two-sided-long-edge');
     } else {

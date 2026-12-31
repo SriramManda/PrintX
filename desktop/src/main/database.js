@@ -645,24 +645,27 @@ class PrintXDatabase {
   }
 
   // ---------------- QR Jobs ----------------
-  nextQrToken() {
+  nextQrToken(prefix = 'PX-W') {
     const row = this._get('SELECT MAX(token_num) AS max_num FROM qr_jobs;');
     const nextNum = row && row.max_num ? Number(row.max_num) + 1 : 101;
-    return { tokenNum: nextNum, token: `PX-${nextNum}` };
+    return { tokenNum: nextNum, token: `${prefix}${nextNum}` };
   }
 
   addQrJob(job) {
-    const { tokenNum, token } = job.token && job.token_num
-      ? { tokenNum: job.token_num, token: job.token }
-      : this.nextQrToken();
+    const origin = String(job.origin || 'wifi');
+    const defaultPrefix = origin === 'cloud_4g5g' ? 'PX-C' : 'PX-W';
+    const next = this.nextQrToken(defaultPrefix);
 
-    // Handle token uniqueness if coming from cloud relay with an overlapping token
-    let finalToken = token;
-    let finalNum = tokenNum;
-    if (this._get('SELECT id FROM qr_jobs WHERE token = ? OR token_num = ?;', [finalToken, finalNum])) {
-      const next = this.nextQrToken();
+    // For cloud relay jobs, preserve the exact token shown on the customer's phone whenever possible.
+    let finalToken = job.token ? String(job.token).trim() : next.token;
+    let finalNum = Number(job.token_num) > 0 ? Number(job.token_num) : next.tokenNum;
+
+    // Guarantee unique token_num in SQLite without altering a non-colliding cloud token string.
+    if (this._get('SELECT id FROM qr_jobs WHERE token_num = ?;', [finalNum])) {
       finalNum = next.tokenNum;
-      finalToken = next.token;
+    }
+    if (this._get('SELECT id FROM qr_jobs WHERE token = ?;', [finalToken])) {
+      finalToken = `${defaultPrefix}${finalNum}`;
     }
 
     const row = {

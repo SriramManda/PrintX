@@ -265,6 +265,7 @@ class RelaySyncClient {
         const autoGo = Boolean(this.shouldAutoPrint());
         const saved = this.db.addQrJob({
           id: `relay_${rj.id}`,
+          token: rj.token || undefined,
           filename: rj.filename || 'document',
           stored_name: storedName,
           ext,

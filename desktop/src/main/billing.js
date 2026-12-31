@@ -110,11 +110,35 @@ function csvCell(val) {
   return s;
 }
 
+function normalizePageRangeArg(totalPages, rangeStr) {
+  const total = Math.max(1, parseInt(totalPages, 10) || 1);
+  const raw = String(rangeStr || 'all').trim().toLowerCase();
+  if (!raw || raw === 'all') return '';
+
+  const valid = [];
+  for (const part of raw.split(',')) {
+    const token = part.trim();
+    if (!token) continue;
+    const dash = token.match(/^(\d+)\s*-\s*(\d+)$/);
+    if (dash) {
+      let start = Math.max(1, Math.min(total, parseInt(dash[1], 10)));
+      let end = Math.max(1, Math.min(total, parseInt(dash[2], 10)));
+      if (start > end) [start, end] = [end, start];
+      valid.push(start === end ? `${start}` : `${start}-${end}`);
+    } else if (/^\d+$/.test(token)) {
+      const p = parseInt(token, 10);
+      if (p >= 1 && p <= total) valid.push(`${p}`);
+    }
+  }
+  return valid.join(',');
+}
+
 module.exports = {
   CURRENCY_SYMBOLS,
   currencySymbol,
   formatMoney,
   parsePageRange,
+  normalizePageRangeArg,
   calculatePrintCost,
   round2,
   localTimestamp,

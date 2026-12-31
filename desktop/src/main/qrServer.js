@@ -4,6 +4,7 @@ const http = require('http');
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
+const crypto = require('crypto');
 const QRCode = require('qrcode');
 const { calculatePrintCost, parsePageRange, localTimestamp } = require('./billing');
 const { detectPageCount } = require('./pageCounter');
@@ -228,7 +229,7 @@ class QrDropServer {
       }
       if (pathname === '/api/health') {
         const s = this.db.getSettings();
-        return this._sendJson(res, 200, { ok: true, shop_id: s.shop_id, version: '3.1.0' });
+        return this._sendJson(res, 200, { ok: true, shop_id: s.shop_id, version: '3.1.1' });
       }
       if (pathname === '/api/info') {
         const s = this.db.getSettings();
@@ -314,7 +315,7 @@ class QrDropServer {
           return this._sendJson(res, 400, { error: 'Supported files: PDF, DOC, DOCX, JPG, PNG, WEBP, TXT.' });
         }
 
-        const jobId = String(Date.now());
+        const jobId = `${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
         const storedName = `${jobId}${ext}`;
         const storedPath = path.join(this.uploadsDir, storedName);
         fs.writeFileSync(storedPath, file.data);

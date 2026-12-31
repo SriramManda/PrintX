@@ -127,7 +127,7 @@
     <section class="card token-card" id="token-card" style="display:none;">
       <span class="shop-badge green">UPLOADED</span>
       <h2>Your Pickup Token</h2>
-      <div class="token-display" id="token-value">PX-101</div>
+      <div class="token-display" id="token-value">PX-W101</div>
       <p class="sub" id="token-meta">Show this token at the counter.</p>
       <div class="status-pill" id="live-status">Waiting for shop owner approval...</div>
       <button type="button" class="btn-secondary" id="new-upload-btn">Upload Another File</button>
@@ -160,7 +160,7 @@
       if (b === 'STAPLE') total += Number(settings.staple_fee || 0) * copies;
       if (b === 'SPIRAL') total += Number(settings.spiral_fee || 0) * copies;
       $('total-price').textContent = `${sym()}${total.toFixed(2)}`;
-      $('price-hint').textContent = `B&W ${sym()}${Number(settings.bw_price).toFixed(2)}/pg · Color ${sym()}${Number(settings.color_price).toFixed(2)}/pg`;
+      $('price-hint').textContent = `B&W ${sym()}${Number(settings.bw_price).toFixed(2)}/pg · Color ${sym()}${Number(settings.color_price).toFixed(2)}/pg · PDF/DOCX pages auto-counted on upload`;
     }
 
     async function loadShopInfo() {

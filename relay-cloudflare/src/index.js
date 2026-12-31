@@ -183,7 +183,7 @@ const SCAN_HTML = `<!DOCTYPE html>
     </div>
     <div class="card" id="ok-card" style="display:none;text-align:center;">
       <div class="pill" id="st-badge">QUEUED</div>
-      <div class="token" id="st-token">#PX-101</div>
+      <div class="token" id="st-token">#PX-C101</div>
       <p style="font-size:13px;color:var(--muted);" id="st-note">Sent to shop. Show this token at the counter.</p>
       <div class="total"><span id="st-sum">Summary</span><strong id="st-cost">₹2.00</strong></div>
       <button class="btn" type="button" onclick="location.reload()">Send Another Document</button>
@@ -434,7 +434,7 @@ export default {
       let binding = String(form.get("binding") || "NONE");
       if (!["NONE", "STAPLE", "SPIRAL"].includes(binding)) binding = "NONE";
       const cost = calcCost(pages, copies, mode, sides, paperSize, binding, settings);
-      const token = `PX-${tokenNum}`;
+      const token = `PX-C${tokenNum}`;
 
       const job = {
         id: jobId,
