@@ -22,6 +22,31 @@ let printerManager = null;
 let qrServer = null;
 let relayClient = null;
 let uploadsDir = '';
+let maintenanceTimer = null;
+
+function appendErrorLog(kind, err) {
+  try {
+    const dir = path.join(app.getPath('appData'), 'PrintX');
+    fs.mkdirSync(dir, { recursive: true });
+    const logPath = path.join(dir, 'printx-error.log');
+    // Cap log file at 512 KB so it never fills disk over 10+ years of 24/7 operation
+    if (fs.existsSync(logPath) && fs.statSync(logPath).size > 512 * 1024) {
+      fs.renameSync(logPath, `${logPath}.old`);
+    }
+    const line = `[${localTimestamp()}] [${kind}] ${err && err.stack ? err.stack : String(err)}\n`;
+    fs.appendFileSync(logPath, line, 'utf8');
+  } catch {
+    // Logging is best-effort
+  }
+}
+
+// Keep the app alive for unattended 24/7 shop operation on transient unexpected errors
+process.on('uncaughtException', (err) => {
+  appendErrorLog('uncaughtException', err);
+});
+process.on('unhandledRejection', (reason) => {
+  appendErrorLog('unhandledRejection', reason);
+});
 
 // In-memory only: resets automatically on every PrintX launch so the owner grants printer access once per session.
 const printerSession = {
@@ -127,6 +152,19 @@ async function createWindow() {
   mainWindow.on('closed', () => {
     mainWindow = null;
   });
+
+  // Self-heal if the Chromium renderer crashes or hangs on a 24/7 shop PC
+  let lastReloadAt = 0;
+  mainWindow.webContents.on('render-process-gone', (_evt, details) => {
+    appendErrorLog('render-process-gone', JSON.stringify(details || {}));
+    if (mainWindow && !mainWindow.isDestroyed() && Date.now() - lastReloadAt > 10000) {
+      lastReloadAt = Date.now();
+      mainWindow.reload();
+    }
+  });
+  mainWindow.on('unresponsive', () => {
+    appendErrorLog('window-unresponsive', 'Renderer became unresponsive');
+  });
 }
 
 async function bootstrapServices() {
@@ -211,6 +249,20 @@ async function bootstrapServices() {
     shouldAutoPrint: canAutoPrint,
   });
   relayClient.start(20000);
+
+  // Daily background DB pruning so 24/7 PCs that rarely restart stay fast for 10+ years
+  if (maintenanceTimer) clearInterval(maintenanceTimer);
+  maintenanceTimer = setInterval(() => {
+    try {
+      if (db) {
+        db._pruneOldOperationalData();
+        db.persistSync();
+      }
+    } catch (err) {
+      appendErrorLog('maintenance', err);
+    }
+  }, 24 * 3600 * 1000);
+  if (maintenanceTimer.unref) maintenanceTimer.unref();
 }
 
 function registerIpc() {
@@ -484,6 +536,10 @@ app.whenReady().then(async () => {
 });
 
 app.on('before-quit', async () => {
+  if (maintenanceTimer) {
+    clearInterval(maintenanceTimer);
+    maintenanceTimer = null;
+  }
   if (printerManager) printerManager.stopMonitoring();
   if (relayClient) relayClient.stop();
   if (qrServer) await qrServer.stop();
