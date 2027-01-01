@@ -6,8 +6,100 @@ const path = require('path');
 const os = require('os');
 const crypto = require('crypto');
 const QRCode = require('qrcode');
+const { PNG } = require('pngjs');
 const { calculatePrintCost, parsePageRange, localTimestamp } = require('./billing');
 const { detectPageCount } = require('./pageCounter');
+
+let cachedLogoDataUri = null;
+let cachedLogoPng = null;
+
+function loadLogoAssets() {
+  const logoPath = path.join(__dirname, 'public', 'icon.png');
+  if (!fs.existsSync(logoPath)) return { dataUri: '', png: null };
+  if (!cachedLogoDataUri) {
+    const raw = fs.readFileSync(logoPath);
+    cachedLogoDataUri = `data:image/png;base64,${raw.toString('base64')}`;
+    try {
+      cachedLogoPng = PNG.sync.read(raw);
+    } catch {
+      cachedLogoPng = null;
+    }
+  }
+  return { dataUri: cachedLogoDataUri, png: cachedLogoPng };
+}
+
+function compositeLogoOnQrPng(qrBuf, logoPng) {
+  if (!logoPng) return qrBuf;
+  const qr = PNG.sync.read(qrBuf);
+  const w = qr.width;
+  const h = qr.height;
+
+  // Keep logo + padding comfortably inside Error Correction H (30% recovery)
+  const badgeSize = Math.round(Math.min(w, h) * 0.22);
+  const logoSize = Math.round(badgeSize * 0.80);
+  const badgeRadius = Math.round(badgeSize * 0.22);
+  const bx0 = Math.floor((w - badgeSize) / 2);
+  const by0 = Math.floor((h - badgeSize) / 2);
+  const lx0 = Math.floor((w - logoSize) / 2);
+  const ly0 = Math.floor((h - logoSize) / 2);
+
+  // Draw white rounded-square badge with subtle border
+  for (let y = by0; y < by0 + badgeSize; y += 1) {
+    for (let x = bx0; x < bx0 + badgeSize; x += 1) {
+      const dx = Math.max(0, Math.max(bx0 + badgeRadius - x, x - (bx0 + badgeSize - 1 - badgeRadius)));
+      const dy = Math.max(0, Math.max(by0 + badgeRadius - y, y - (by0 + badgeSize - 1 - badgeRadius)));
+      const dist = Math.sqrt(dx * dx + dy * dy);
+      if (dist > badgeRadius + 0.5) continue;
+      const isBorder = dist > badgeRadius - 2.5;
+      const idx = (y * w + x) * 4;
+      const val = isBorder ? 226 : 255;
+      qr.data[idx] = val;
+      qr.data[idx + 1] = val;
+      qr.data[idx + 2] = isBorder ? 232 : 255;
+      qr.data[idx + 3] = 255;
+    }
+  }
+
+  // Bilinear-sample logo onto QR center with rounded-square clip + alpha blending
+  // (clips 9% margin off icon.png to trim faint outer corner artifacts cleanly)
+  const trim = 0.09;
+  const logoRadius = Math.round(logoSize * 0.22);
+  for (let y = 0; y < logoSize; y += 1) {
+    const sy = (trim + (y / (logoSize - 1)) * (1 - 2 * trim)) * (logoPng.height - 1);
+    const sy0 = Math.floor(sy);
+    const sy1 = Math.min(logoPng.height - 1, sy0 + 1);
+    const fy = sy - sy0;
+
+    for (let x = 0; x < logoSize; x += 1) {
+      const cdx = Math.max(0, Math.max(logoRadius - x, x - (logoSize - 1 - logoRadius)));
+      const cdy = Math.max(0, Math.max(logoRadius - y, y - (logoSize - 1 - logoRadius)));
+      const cdist = Math.sqrt(cdx * cdx + cdy * cdy);
+      if (cdist > logoRadius + 0.5) continue;
+
+      const sx = (trim + (x / (logoSize - 1)) * (1 - 2 * trim)) * (logoPng.width - 1);
+      const sx0 = Math.floor(sx);
+      const sx1 = Math.min(logoPng.width - 1, sx0 + 1);
+      const fx = sx - sx0;
+
+      const sample = (px, py, c) => logoPng.data[(py * logoPng.width + px) * 4 + c];
+      const bilerp = (c) =>
+        (1 - fx) * (1 - fy) * sample(sx0, sy0, c) +
+        fx * (1 - fy) * sample(sx1, sy0, c) +
+        (1 - fx) * fy * sample(sx0, sy1, c) +
+        fx * fy * sample(sx1, sy1, c);
+
+      const alpha = (bilerp(3) / 255) * (cdist > logoRadius - 0.5 ? 0.5 : 1);
+      if (alpha <= 0.01) continue;
+      const idx = ((ly0 + y) * w + (lx0 + x)) * 4;
+      qr.data[idx] = Math.round(bilerp(0) * alpha + qr.data[idx] * (1 - alpha));
+      qr.data[idx + 1] = Math.round(bilerp(1) * alpha + qr.data[idx + 1] * (1 - alpha));
+      qr.data[idx + 2] = Math.round(bilerp(2) * alpha + qr.data[idx + 2] * (1 - alpha));
+      qr.data[idx + 3] = 255;
+    }
+  }
+
+  return PNG.sync.write(qr);
+}
 
 const ALLOWED_EXTS = new Set(['.pdf', '.doc', '.docx', '.png', '.jpg', '.jpeg', '.webp', '.txt']);
 const MAX_UPLOAD_BYTES = 25 * 1024 * 1024; // 25 MB
@@ -123,24 +215,63 @@ class QrDropServer {
   async generateQrDataUrl(text) {
     const key = String(text || '');
     if (this.qrCache.has(key)) return this.qrCache.get(key);
-    const dataUrl = await QRCode.toDataURL(key, {
-      width: 512,
-      margin: 2,
-      color: { dark: '#050505', light: '#FFFFFF' },
-      errorCorrectionLevel: 'M',
-    });
+
+    const { dataUri } = loadLogoAssets();
+    let finalUrl = '';
+    if (dataUri) {
+      try {
+        const svg = await QRCode.toString(key, {
+          type: 'svg',
+          width: 512,
+          margin: 2,
+          color: { dark: '#050505', light: '#FFFFFF' },
+          errorCorrectionLevel: 'H',
+        });
+        const vbMatch = svg.match(/viewBox="0 0 ([\d.]+) ([\d.]+)"/i);
+        const vbSize = vbMatch ? parseFloat(vbMatch[1]) : 41;
+        const badgeSize = vbSize * 0.22;
+        const logoSize = badgeSize * 0.80;
+        const bx = (vbSize - badgeSize) / 2;
+        const by = (vbSize - badgeSize) / 2;
+        const lx = (vbSize - logoSize) / 2;
+        const ly = (vbSize - logoSize) / 2;
+        const radius = badgeSize * 0.22;
+        const logoRadius = logoSize * 0.22;
+        const imgPad = logoSize * 0.11;
+        const overlay =
+          `<defs><clipPath id="px-logo-clip"><rect x="${lx.toFixed(2)}" y="${ly.toFixed(2)}" width="${logoSize.toFixed(2)}" height="${logoSize.toFixed(2)}" rx="${logoRadius.toFixed(2)}" ry="${logoRadius.toFixed(2)}"/></clipPath></defs>` +
+          `<rect x="${bx.toFixed(2)}" y="${by.toFixed(2)}" width="${badgeSize.toFixed(2)}" height="${badgeSize.toFixed(2)}" rx="${radius.toFixed(2)}" ry="${radius.toFixed(2)}" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="${(vbSize * 0.008).toFixed(3)}"/>` +
+          `<image href="${dataUri}" x="${(lx - imgPad).toFixed(2)}" y="${(ly - imgPad).toFixed(2)}" width="${(logoSize + 2 * imgPad).toFixed(2)}" height="${(logoSize + 2 * imgPad).toFixed(2)}" clip-path="url(#px-logo-clip)" preserveAspectRatio="xMidYMid slice"/>`;
+        const brandedSvg = svg.replace('</svg>', `${overlay}</svg>`);
+        finalUrl = `data:image/svg+xml;base64,${Buffer.from(brandedSvg, 'utf8').toString('base64')}`;
+      } catch {
+        finalUrl = '';
+      }
+    }
+
+    if (!finalUrl) {
+      finalUrl = await QRCode.toDataURL(key, {
+        width: 512,
+        margin: 2,
+        color: { dark: '#050505', light: '#FFFFFF' },
+        errorCorrectionLevel: 'H',
+      });
+    }
+
     if (this.qrCache.size > 16) this.qrCache.clear();
-    this.qrCache.set(key, dataUrl);
-    return dataUrl;
+    this.qrCache.set(key, finalUrl);
+    return finalUrl;
   }
 
   async generateQrPngBuffer(text) {
-    return QRCode.toBuffer(String(text || ''), {
+    const rawQr = await QRCode.toBuffer(String(text || ''), {
       width: 900,
       margin: 2,
       color: { dark: '#050505', light: '#FFFFFF' },
-      errorCorrectionLevel: 'M',
+      errorCorrectionLevel: 'H',
     });
+    const { png } = loadLogoAssets();
+    return compositeLogoOnQrPng(rawQr, png);
   }
 
   start() {
@@ -229,7 +360,7 @@ class QrDropServer {
       }
       if (pathname === '/api/health') {
         const s = this.db.getSettings();
-        return this._sendJson(res, 200, { ok: true, shop_id: s.shop_id, version: '3.1.4' });
+        return this._sendJson(res, 200, { ok: true, shop_id: s.shop_id, version: '3.1.5' });
       }
       if (pathname === '/api/info') {
         const s = this.db.getSettings();
