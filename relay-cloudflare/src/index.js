@@ -132,135 +132,169 @@ const SCAN_HTML = `<!DOCTYPE html>
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0">
-  <title>PrintX Drop - Upload and Print</title>
+  <title>PrintX Drop - Multi-File Print &amp; Photocopy</title>
   <style>
-    :root { --bg:#0b0d12; --surface:#141821; --surface2:#1c2230; --border:rgba(255,255,255,0.1); --text:#f6f8fb; --muted:#98a2b3; --primary:#0066ff; --green:#22c55e; }
+    :root { --bg:#0b0d12; --surface:#141821; --surface2:#1c2230; --border:rgba(255,255,255,0.1); --text:#f6f8fb; --muted:#98a2b3; --primary:#0066ff; --green:#22c55e; --red:#ef4444; }
     * { box-sizing:border-box; }
     body { margin:0; background:var(--bg); color:var(--text); font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Inter,sans-serif; min-height:100dvh; }
-    .top { display:flex; justify-content:space-between; align-items:center; padding:14px 16px; border-bottom:1px solid var(--border); background:var(--surface); }
+    .top { display:flex; justify-content:space-between; align-items:center; padding:14px 16px; border-bottom:1px solid var(--border); background:var(--surface); position:sticky; top:0; z-index:10; }
     .top h1 { margin:0; font-size:17px; }
     .pill { font-size:11px; font-weight:700; padding:5px 10px; border-radius:999px; background:rgba(0,102,255,.16); color:#66a3ff; }
-    .wrap { max-width:460px; margin:0 auto; padding:14px 14px 40px; }
-    .card { background:var(--surface); border:1px solid var(--border); border-radius:16px; padding:18px; }
-    .drop { display:block; width:100%; border:2px dashed rgba(0,102,255,.5); background:rgba(0,102,255,.06); border-radius:14px; padding:22px 14px; text-align:center; cursor:pointer; margin-bottom:14px; }
-    .drop.ok { border-color:var(--green); background:rgba(34,197,94,.08); }
+    .wrap { max-width:500px; margin:0 auto; padding:14px 14px 115px; }
+    .card { background:var(--surface); border:1px solid var(--border); border-radius:16px; padding:16px; }
+    .actions { display:grid; grid-template-columns:1.35fr 1fr; gap:8px; margin-bottom:12px; }
+    .drop { display:flex; flex-direction:column; align-items:center; justify-content:center; border:2px dashed rgba(0,102,255,.5); background:rgba(0,102,255,.07); border-radius:14px; padding:16px 10px; text-align:center; cursor:pointer; }
     .drop input { display:none; }
-    .row { display:grid; grid-template-columns:1fr 1fr; gap:10px; }
-    .field { margin-bottom:11px; }
-    label { display:block; font-size:11px; font-weight:700; color:var(--muted); margin-bottom:4px; }
-    input, select { width:100%; padding:10px 11px; border-radius:10px; border:1px solid var(--border); background:var(--surface2); color:var(--text); font-size:14px; }
-    .seg { display:grid; grid-template-columns:1fr 1fr; gap:4px; background:var(--surface2); padding:3px; border-radius:10px; }
-    .seg button { border:none; background:transparent; color:var(--muted); padding:8px 4px; border-radius:8px; font-weight:700; cursor:pointer; }
-    .seg button.active { background:var(--primary); color:#fff; }
-    .total { display:flex; justify-content:space-between; align-items:center; gap:12px; padding:14px; border-radius:12px; background:rgba(0,102,255,.16); margin:12px 0; }
-    .total strong { font-size:22px; white-space:nowrap; }
-    .btn { width:100%; border:none; background:var(--primary); color:#fff; padding:13px; border-radius:12px; font-size:14px; font-weight:700; cursor:pointer; }
+    .drop strong { font-size:13px; }
+    .drop small { font-size:10.5px; color:var(--muted); margin-top:3px; }
+    .copy-btn { border:2px dashed rgba(34,197,94,.45); background:rgba(34,197,94,.08); color:#86efac; border-radius:14px; padding:14px 10px; font-size:13px; font-weight:700; cursor:pointer; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:3px; }
+    .copy-btn small { font-size:10.5px; font-weight:500; color:var(--muted); }
+    .items { display:flex; flex-direction:column; gap:9px; margin-bottom:12px; }
+    .item { background:var(--surface2); border:1px solid var(--border); border-radius:13px; padding:11px; }
+    .ihead { display:flex; justify-content:space-between; align-items:flex-start; gap:8px; margin-bottom:8px; }
+    .ititle { font-size:13px; font-weight:700; word-break:break-word; }
+    .ibadge { font-size:10px; font-weight:700; text-transform:uppercase; padding:2px 6px; border-radius:999px; background:rgba(0,102,255,.22); color:#93c5fd; margin-right:5px; }
+    .ibadge.c { background:rgba(34,197,94,.2); color:#86efac; }
+    .imeta { font-size:10.5px; color:var(--muted); margin-top:2px; }
+    .rm { border:none; background:rgba(239,68,68,.2); color:#fca5a5; width:24px; height:24px; border-radius:7px; font-weight:800; cursor:pointer; flex-shrink:0; }
+    .g3 { display:grid; grid-template-columns:repeat(3,1fr); gap:6px; margin-bottom:6px; }
+    .g2 { display:grid; grid-template-columns:1fr 1fr; gap:6px; }
+    .field { margin-bottom:9px; }
+    label { display:block; font-size:10px; font-weight:700; color:var(--muted); margin-bottom:3px; text-transform:uppercase; }
+    input, select { width:100%; padding:8px 9px; border-radius:8px; border:1px solid var(--border); background:var(--bg); color:var(--text); font-size:13px; }
+    .ifoot { display:flex; justify-content:space-between; align-items:center; margin-top:7px; padding-top:7px; border-top:1px solid var(--border); font-size:11.5px; color:var(--muted); }
+    .ifoot strong { color:#66a3ff; font-size:14px; font-family:ui-monospace,Menlo,monospace; }
     .err { display:none; background:rgba(239,68,68,.15); color:#fca5a5; padding:10px; border-radius:10px; font-size:12px; margin-bottom:10px; }
-    .token { font-family:ui-monospace,Menlo,monospace; font-size:36px; font-weight:900; color:#66a3ff; text-align:center; margin:12px 0; }
+    .bar { position:fixed; left:0; right:0; bottom:0; background:rgba(20,24,33,.97); backdrop-filter:blur(10px); border-top:1px solid var(--border); padding:10px 14px 14px; z-index:20; }
+    .bar-in { max-width:500px; margin:0 auto; display:flex; justify-content:space-between; align-items:center; gap:10px; }
+    .fr span { display:block; font-size:10px; font-weight:700; color:var(--muted); text-transform:uppercase; }
+    .fr strong { font-size:21px; font-family:ui-monospace,Menlo,monospace; color:#66a3ff; }
+    .fr small { display:block; font-size:10.5px; color:var(--muted); }
+    .btn { border:none; background:var(--primary); color:#fff; padding:12px 16px; border-radius:11px; font-size:14px; font-weight:700; cursor:pointer; min-width:155px; }
+    .btn:disabled { opacity:.55; }
+    .tlist { display:flex; flex-direction:column; gap:8px; margin:12px 0; text-align:left; }
+    .trow { display:flex; justify-content:space-between; align-items:center; gap:8px; padding:10px; border-radius:11px; background:var(--surface2); border:1px solid var(--border); }
+    .trow strong { font-family:ui-monospace,Menlo,monospace; font-size:15px; color:#66a3ff; }
+    .trow small { display:block; font-size:11px; color:var(--muted); }
   </style>
 </head>
 <body>
   <div class="top"><h1 id="shop-name">PrintX Drop</h1><span class="pill" id="shop-pill">Loading</span></div>
   <div class="wrap">
     <div class="card" id="form-card">
+      <div style="font-size:12px;color:var(--muted);margin-bottom:10px;" id="hint">Select multiple files or add photocopy items. Combined final rate is shown at the bottom.</div>
       <div class="err" id="err"></div>
-      <form id="f">
-        <label class="drop" id="dz"><input type="file" id="file" accept=".pdf,.doc,.docx,.png,.jpg,.jpeg,.webp,.txt" required><strong id="flabel">Tap to choose PDF, DOC/DOCX, Photo, or Text</strong><div style="font-size:11px;color:var(--muted);margin-top:4px" id="fsub">Sent securely to shop printer</div></label>
-        <div class="row">
-          <div class="field"><label>Copies</label><input type="number" id="copies" min="1" max="200" value="1"></div>
-          <div class="field"><label>Pages (auto for PDF/TXT)</label><input type="number" id="pages" min="1" max="9999" value="1"></div>
-        </div>
-        <div class="row">
-          <div class="field"><label>Color Mode</label><div class="seg"><button type="button" class="active" data-mode="BW">B&amp;W</button><button type="button" data-mode="COLOR">Color</button></div></div>
-          <div class="field"><label>Sides</label><div class="seg"><button type="button" class="active" data-sides="ONE_SIDED">One sided</button><button type="button" data-sides="TWO_SIDED">Two sided</button></div></div>
-        </div>
-        <div class="row">
-          <div class="field"><label>Paper Size</label><select id="paper"><option value="A4">A4</option><option value="A3">A3</option><option value="Letter">Letter</option><option value="Legal">Legal</option></select></div>
-          <div class="field"><label>Orientation</label><select id="orient"><option value="PORTRAIT">Portrait</option><option value="LANDSCAPE">Landscape</option></select></div>
-        </div>
-        <div class="row">
-          <div class="field"><label>Page Range</label><input type="text" id="range" value="all" placeholder="all or 1-3,5"></div>
-          <div class="field"><label>Finishing (per copy)</label><select id="binding"><option value="NONE">None</option><option value="STAPLE">Staple</option><option value="SPIRAL">Spiral</option></select></div>
-        </div>
-        <div class="row">
-          <div class="field"><label>Your Name</label><input type="text" id="cname" placeholder="Optional"></div>
-          <div class="field"><label>Phone</label><input type="tel" id="cphone" placeholder="Optional"></div>
-        </div>
-        <div class="total"><span id="hint">Estimated Total</span><strong id="tprice">₹2.00</strong></div>
-        <button class="btn" type="submit" id="sbtn">Send to Shop Printer</button>
-      </form>
+      <div class="actions">
+        <label class="drop"><input type="file" id="file" accept=".pdf,.doc,.docx,.png,.jpg,.jpeg,.webp,.txt" multiple><strong>+ Add Print File(s)</strong><small>Multi-select PDF, DOC, IMG</small></label>
+        <button type="button" class="copy-btn" id="copy-btn">+ Add Photocopy<small>No file needed</small></button>
+      </div>
+      <div class="items" id="items"></div>
+      <div class="g2">
+        <div class="field"><label>Your Name</label><input type="text" id="cname" placeholder="Optional"></div>
+        <div class="field"><label>Phone</label><input type="tel" id="cphone" placeholder="Optional"></div>
+      </div>
+      <div class="field" style="margin-bottom:0;"><label>Order Notes</label><input type="text" id="cnotes" placeholder="Optional instructions"></div>
     </div>
     <div class="card" id="ok-card" style="display:none;text-align:center;">
-      <div class="pill" id="st-badge">QUEUED</div>
-      <div class="token" id="st-token">#PX-C101</div>
-      <p style="font-size:13px;color:var(--muted);" id="st-note">Sent to shop. Show this token at the counter.</p>
-      <div class="total"><span id="st-sum">Summary</span><strong id="st-cost">₹2.00</strong></div>
-      <button class="btn" type="button" onclick="location.reload()">Send Another Document</button>
+      <div class="pill">SENT TO SHOP</div>
+      <h2 style="margin:10px 0 4px;font-size:18px;">Your Pickup Token(s)</h2>
+      <div class="tlist" id="tlist"></div>
+      <div class="ifoot" style="border-top:none;padding-top:4px;font-size:13px;"><span>Final Total</span><strong id="st-cost">₹0.00</strong></div>
+      <button class="btn" style="width:100%;margin-top:12px;" type="button" onclick="location.reload()">Start New Order</button>
+    </div>
+  </div>
+  <div class="bar" id="bar">
+    <div class="bar-in">
+      <div class="fr"><span>Final Rate</span><strong id="tprice">₹0.00</strong><small id="smeta">Add a file or photocopy</small></div>
+      <button class="btn" type="button" id="sbtn" disabled>Send Order</button>
     </div>
   </div>
   <script>
     const shopId = new URLSearchParams(location.search).get("shop") || "";
     let cfg = { bw_price:2, color_price:10, duplex_discount_percent:10, a3_multiplier:2, staple_fee:5, spiral_fee:40 };
-    let mode="BW", sides="ONE_SIDED", activeToken=null;
-    document.getElementById("shop-pill").textContent = shopId || "No Shop";
+    let items = [], uidSeq = 1, activeTokens = [], pollT = null;
+    const $ = id => document.getElementById(id);
+    const esc = s => String(s==null?"":s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");
+    $("shop-pill").textContent = shopId || "No Shop";
     fetch("/api/shop/public?shop=" + encodeURIComponent(shopId)).then(r=>r.json()).then(d=>{
-      if(d.error){ const e=document.getElementById("err"); e.textContent=d.error; e.style.display="block"; document.getElementById("sbtn").disabled=true; return; }
-      document.getElementById("shop-name").textContent = d.shop_name;
-      cfg = d.settings;
-      const a3o = document.querySelector('#paper option[value="A3"]');
-      if(a3o) a3o.textContent = \`A3 (\${cfg.a3_multiplier ?? 2}× rate)\`;
-      const sto = binding.querySelector('option[value="STAPLE"]');
-      if(sto) sto.textContent = \`Staple (+₹\${Number(cfg.staple_fee ?? 5).toFixed(2)})\`;
-      const spo = binding.querySelector('option[value="SPIRAL"]');
-      if(spo) spo.textContent = \`Spiral (+₹\${Number(cfg.spiral_fee ?? 40).toFixed(2)})\`;
-      hint.textContent = \`B&W ₹\${cfg.bw_price}/pg · Color ₹\${cfg.color_price}/pg · Duplex \${cfg.duplex_discount_percent}% off\`;
-      calc();
+      if(d.error){ const e=$("err"); e.textContent=d.error; e.style.display="block"; $("sbtn").disabled=true; return; }
+      $("shop-name").textContent = d.shop_name; cfg = d.settings || cfg;
+      $("hint").textContent = "B&W ₹"+cfg.bw_price+"/pg · Color ₹"+cfg.color_price+"/pg · Duplex "+cfg.duplex_discount_percent+"% off (2+ pg)";
+      totals();
     });
     function rPages(tp, str){
-      const s=(str||"").trim().toLowerCase(); if(!s||s==="all") return tp;
+      const s=String(str||"").trim().toLowerCase(); if(!s||s==="all") return tp;
       const set=new Set(); for(const ch of s.split(",")){ const c=ch.trim();
-        if(c.includes("-")){ const [a,b]=c.split("-").map(x=>parseInt(x,10)); if(a&&b&&a<=b) for(let i=Math.max(1,a);i<=Math.min(b,tp);i++) set.add(i); }
-        else if(/^\\d+$/.test(c)){ const p=parseInt(c,10); if(p>=1&&p<=tp) set.add(p); }
+        if(c.includes("-")){ const parts=c.split("-").map(x=>parseInt(x,10)); let a=parts[0],b=parts[1]; if(a&&b){ if(a>b){const t=a;a=b;b=t;} for(let i=Math.max(1,a);i<=Math.min(b,tp);i++) set.add(i); } }
+        else if(/^\d+$/.test(c)){ const p=parseInt(c,10); if(p>=1&&p<=tp) set.add(p); }
       } return set.size?set.size:tp;
     }
-    function calc(){
-      const c=Math.max(1,parseInt(copies.value,10)||1), p=rPages(Math.max(1,parseInt(pages.value,10)||1), range.value);
-      let r = mode==="COLOR"?cfg.color_price:cfg.bw_price; if(paper.value==="A3") r*=cfg.a3_multiplier;
-      let t = p*c*r; if(sides==="TWO_SIDED"&&p>=2) t*=(1-cfg.duplex_discount_percent/100);
-      if(binding.value==="STAPLE") t+=cfg.staple_fee*c; if(binding.value==="SPIRAL") t+=cfg.spiral_fee*c;
-      tprice.textContent="₹"+t.toFixed(2);
+    function costOf(it){
+      const c=Math.max(1,Math.min(200,parseInt(it.copies,10)||1)), tp=Math.max(1,parseInt(it.pages,10)||1);
+      const p=it.kind==="copy"?tp:rPages(tp,it.range);
+      let r=it.mode==="COLOR"?Number(cfg.color_price):Number(cfg.bw_price); if(it.paper==="A3") r*=Number(cfg.a3_multiplier||2);
+      let t=p*c*r; if(it.sides==="TWO_SIDED"&&p>=2) t*=(1-Number(cfg.duplex_discount_percent||0)/100);
+      if(it.binding==="STAPLE") t+=Number(cfg.staple_fee||0)*c; if(it.binding==="SPIRAL") t+=Number(cfg.spiral_fee||0)*c;
+      return {p,c,t:Math.round(t*100)/100};
     }
-    document.querySelectorAll("[data-mode]").forEach(b=>b.onclick=()=>{document.querySelectorAll("[data-mode]").forEach(x=>x.classList.remove("active"));b.classList.add("active");mode=b.dataset.mode;calc();});
-    document.querySelectorAll("[data-sides]").forEach(b=>b.onclick=()=>{document.querySelectorAll("[data-sides]").forEach(x=>x.classList.remove("active"));b.classList.add("active");sides=b.dataset.sides;calc();});
-    ["copies","pages","range","paper","binding"].forEach(id=>{const el=document.getElementById(id);el.oninput=calc;el.onchange=calc;});
-    file.onchange=()=>{if(file.files[0]){dz.classList.add("ok");flabel.textContent=file.files[0].name;fsub.textContent=(file.files[0].size/1024).toFixed(1)+" KB ready";}};
-    f.onsubmit=async e=>{
-      e.preventDefault(); const errEl=document.getElementById("err"); errEl.style.display="none";
-      const fd=new FormData();
-      fd.append("file",file.files[0]); fd.append("shop_id",shopId); fd.append("copies",copies.value);
-      fd.append("manual_pages",pages.value); fd.append("mode",mode); fd.append("sides",sides);
-      fd.append("paper_size",paper.value); fd.append("orientation",orient.value); fd.append("page_range",range.value);
-      fd.append("binding",binding.value); fd.append("customer_name",cname.value); fd.append("customer_phone",cphone.value);
-      sbtn.disabled=true; sbtn.textContent="Sending...";
+    function totals(){
+      let g=0, pgs=0;
+      items.forEach(it=>{ const k=costOf(it); g+=k.t; pgs+=k.p*k.c; const el=document.querySelector("[data-it='"+it.id+"']"); if(el) el.textContent="₹"+k.t.toFixed(2); });
+      $("tprice").textContent="₹"+g.toFixed(2);
+      $("smeta").textContent=items.length?(items.length+" "+(items.length===1?"item":"items")+" · "+pgs+" pg total"):"Add a file or photocopy";
+      $("sbtn").disabled=items.length===0; $("sbtn").textContent=items.length>1?("Send "+items.length+" Items"):"Send Order";
+    }
+    function draw(){
+      $("items").innerHTML = items.map(it=>{
+        const k=costOf(it), cp=it.kind==="copy";
+        return "<div class='item'><div class='ihead'><div><div class='ititle'><span class='ibadge "+(cp?"c":"")+"'>"+(cp?"Photocopy":"File")+"</span>"+esc(it.label)+"</div><div class='imeta'>"+(cp?"Hand original at counter":((it.file.size/1024).toFixed(0)+" KB · PDF/TXT auto-counted"))+"</div></div><button type='button' class='rm' data-rm='"+it.id+"'>×</button></div>"
+          +"<div class='g3'><div><label>Pages</label><input type='number' min='1' max='9999' value='"+it.pages+"' data-f='pages' data-id='"+it.id+"'></div><div><label>Copies</label><input type='number' min='1' max='200' value='"+it.copies+"' data-f='copies' data-id='"+it.id+"'></div><div><label>Color</label><select data-f='mode' data-id='"+it.id+"'><option value='BW' "+(it.mode==="BW"?"selected":"")+">B&amp;W</option><option value='COLOR' "+(it.mode==="COLOR"?"selected":"")+">Color</option></select></div></div>"
+          +"<div class='g3'><div><label>Sides</label><select data-f='sides' data-id='"+it.id+"'><option value='ONE_SIDED' "+(it.sides==="ONE_SIDED"?"selected":"")+">Single</option><option value='TWO_SIDED' "+(it.sides==="TWO_SIDED"?"selected":"")+">Duplex</option></select></div><div><label>Paper</label><select data-f='paper' data-id='"+it.id+"'><option value='A4' "+(it.paper==="A4"?"selected":"")+">A4</option><option value='A3' "+(it.paper==="A3"?"selected":"")+">A3</option><option value='Letter' "+(it.paper==="Letter"?"selected":"")+">Letter</option><option value='Legal' "+(it.paper==="Legal"?"selected":"")+">Legal</option></select></div><div><label>Finish</label><select data-f='binding' data-id='"+it.id+"'><option value='NONE' "+(it.binding==="NONE"?"selected":"")+">None</option><option value='STAPLE' "+(it.binding==="STAPLE"?"selected":"")+">Staple</option><option value='SPIRAL' "+(it.binding==="SPIRAL"?"selected":"")+">Spiral</option></select></div></div>"
+          +(cp?"":"<div class='g2'><div><label>Range</label><input type='text' value='"+esc(it.range)+"' data-f='range' data-id='"+it.id+"'></div><div><label>Orient</label><select data-f='orient' data-id='"+it.id+"'><option value='PORTRAIT' "+(it.orient==="PORTRAIT"?"selected":"")+">Portrait</option><option value='LANDSCAPE' "+(it.orient==="LANDSCAPE"?"selected":"")+">Landscape</option></select></div></div>")
+          +"<div class='ifoot'><span>"+it.mode+" · "+(it.sides==="TWO_SIDED"?"Duplex":"Single")+" · "+it.paper+"</span><strong data-it='"+it.id+"'>₹"+k.t.toFixed(2)+"</strong></div></div>";
+      }).join("");
+      document.querySelectorAll("[data-rm]").forEach(b=>b.onclick=()=>{items=items.filter(x=>x.id!==Number(b.dataset.rm));draw();});
+      document.querySelectorAll("[data-f]").forEach(el=>{const up=()=>{const it=items.find(x=>x.id===Number(el.dataset.id));if(it){it[el.dataset.f]=el.value;totals();}};el.oninput=up;el.onchange=up;});
+      totals();
+    }
+    $("file").onchange=()=>{Array.from($("file").files||[]).forEach(f=>items.push({id:uidSeq++,kind:"file",file:f,label:f.name,pages:1,copies:1,mode:"BW",sides:"ONE_SIDED",paper:"A4",orient:"PORTRAIT",range:"all",binding:"NONE"}));$("file").value="";$("err").style.display="none";draw();};
+    $("copy-btn").onclick=()=>{items.push({id:uidSeq++,kind:"copy",file:null,label:"Photocopy Order",pages:1,copies:1,mode:"BW",sides:"ONE_SIDED",paper:"A4",orient:"PORTRAIT",range:"all",binding:"NONE"});$("err").style.display="none";draw();};
+    $("sbtn").onclick=async()=>{
+      if(!items.length) return; const errEl=$("err"); errEl.style.display="none"; $("sbtn").disabled=true;
+      const cname=$("cname").value.trim(), cphone=$("cphone").value.trim(), cnotes=$("cnotes").value.trim();
+      const sent=[]; let grand=0;
       try{
-        const res=await fetch("/api/upload",{method:"POST",body:fd}); const d=await res.json();
-        if(!res.ok) throw new Error(d.error||"Upload failed");
-        const j=d.job; activeToken=j.token;
-        document.getElementById("form-card").style.display="none";
-        document.getElementById("ok-card").style.display="block";
-        document.getElementById("st-token").textContent="#"+j.token;
-        document.getElementById("st-sum").textContent=\`\${j.pages} pg · \${j.copies} \${j.copies===1?"copy":"copies"} · \${j.mode}\`;
-        document.getElementById("st-cost").textContent="₹"+Number(j.cost).toFixed(2);
-        const pxPoll = setInterval(async()=>{
-          const sr=await fetch(\`/api/status?shop=\${encodeURIComponent(shopId)}&token=\${encodeURIComponent(activeToken)}\`);
-          if(!sr.ok) return; const sj=await sr.json();
-          const st=String(sj.status||"").toLowerCase();
-          document.getElementById("st-badge").textContent=st.replace(/_/g," ").toUpperCase();
-          document.getElementById("st-note").textContent=sj.dispatch_note||"Waiting";
-          if(["printed","ready_manual","cancelled","error","ready","paid"].includes(st)) clearInterval(pxPoll);
+        for(let i=0;i<items.length;i++){
+          const it=items[i], cp=it.kind==="copy";
+          $("sbtn").textContent="Sending "+(i+1)+"/"+items.length+"…";
+          const fd=new FormData();
+          const fObj=cp?new File(["PRINTX PHOTOCOPY\nCustomer: "+(cname||"Walk-in")+"\nPages: "+it.pages+"\nCopies: "+it.copies+"\nMode: "+it.mode+"\nSides: "+it.sides+"\nPaper: "+it.paper+"\nFinish: "+it.binding+"\n"+cnotes],"Photocopy-"+it.pages+"pg-x"+it.copies+".txt",{type:"text/plain"}):it.file;
+          fd.append("file",fObj); fd.append("shop_id",shopId); fd.append("copies",Math.max(1,Math.min(200,parseInt(it.copies,10)||1)));
+          fd.append("manual_pages",Math.max(1,parseInt(it.pages,10)||1)); fd.append("mode",it.mode); fd.append("sides",it.sides);
+          fd.append("paper_size",it.paper); fd.append("orientation",it.orient); fd.append("page_range",cp?"all":it.range);
+          fd.append("binding",it.binding); fd.append("customer_name",cname); fd.append("customer_phone",cphone);
+          fd.append("notes",((cp?"[PHOTOCOPY] ":"")+cnotes).trim());
+          const res=await fetch("/api/upload",{method:"POST",body:fd}); const d=await res.json();
+          if(!res.ok) throw new Error(d.error||"Upload failed");
+          sent.push(d.job); grand+=Number(d.job.cost||0);
+        }
+        activeTokens=sent.map(j=>({tok:j.token,st:j.status}));
+        $("tlist").innerHTML=sent.map(j=>"<div class='trow'><div><strong>#"+esc(j.token)+"</strong><small>"+esc(j.filename)+" · "+j.pages+" pg × "+j.copies+" · "+j.mode+" · ₹"+Number(j.cost).toFixed(2)+"</small></div><span class='pill' data-ts='"+esc(j.token)+"'>"+esc(j.status.toUpperCase())+"</span></div>").join("");
+        $("st-cost").textContent="₹"+grand.toFixed(2);
+        $("form-card").style.display="none"; $("bar").style.display="none"; $("ok-card").style.display="block";
+        pollT=setInterval(async()=>{
+          let rem=0;
+          for(const a of activeTokens){
+            if(["printed","ready_manual","cancelled","error","ready","paid"].includes(a.st)) continue;
+            const sr=await fetch("/api/status?shop="+encodeURIComponent(shopId)+"&token="+encodeURIComponent(a.tok));
+            if(!sr.ok){rem++;continue;} const sj=await sr.json(); a.st=String(sj.status||"").toLowerCase();
+            const el=document.querySelector("[data-ts='"+a.tok+"']"); if(el) el.textContent=a.st.replace(/_/g," ").toUpperCase();
+            if(!["printed","ready_manual","cancelled","error","ready","paid"].includes(a.st)) rem++;
+          }
+          if(rem===0&&pollT){clearInterval(pollT);pollT=null;}
         },5000);
       }catch(ex){errEl.textContent=ex.message;errEl.style.display="block";}
-      finally{sbtn.disabled=false;sbtn.textContent="Send to Shop Printer";}
+      finally{totals();}
     };
   </script>
 </body>
