@@ -640,7 +640,7 @@ class PrintManager {
 
     const args = [];
     if (targetPrinter) args.push('-d', targetPrinter);
-    args.push('-n', String(Math.max(1, parseInt(job.copies, 10) || 1)));
+    args.push('-n', String(Math.max(1, Math.min(200, parseInt(job.copies, 10) || 1))));
     args.push('-t', `${job.token} ${path.basename(job.filename || filePath)}`);
     if (rangeArg) {
       args.push('-o', `page-ranges=${rangeArg}`);

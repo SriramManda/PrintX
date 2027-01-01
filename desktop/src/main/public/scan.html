@@ -149,12 +149,34 @@
     const $ = (id) => document.getElementById(id);
     const sym = () => symbols[settings.currency] || '₹';
 
+    function countRangePages(total, str) {
+      const s = String(str || '').trim().toLowerCase();
+      if (!s || s === 'all') return total;
+      const chosen = new Set();
+      for (const part of s.split(',')) {
+        const tok = part.trim();
+        if (!tok) continue;
+        const m = tok.match(/^(\d+)\s*-\s*(\d+)$/);
+        if (m) {
+          let a = Math.max(1, Math.min(total, parseInt(m[1], 10)));
+          let b = Math.max(1, Math.min(total, parseInt(m[2], 10)));
+          if (a > b) [a, b] = [b, a];
+          for (let i = a; i <= b; i += 1) chosen.add(i);
+        } else if (/^\d+$/.test(tok)) {
+          const p = parseInt(tok, 10);
+          if (p >= 1 && p <= total) chosen.add(p);
+        }
+      }
+      return chosen.size > 0 ? chosen.size : total;
+    }
+
     function updateEstimate() {
-      const copies = Math.max(1, parseInt($('copies').value, 10) || 1);
-      const pages = Math.max(1, parseInt($('manual-pages').value, 10) || 1);
+      const copies = Math.max(1, Math.min(200, parseInt($('copies').value, 10) || 1));
+      const totalPages = Math.max(1, parseInt($('manual-pages').value, 10) || 1);
+      const pages = countRangePages(totalPages, $('page-range').value);
       let per = mode === 'COLOR' ? Number(settings.color_price) : Number(settings.bw_price);
       if ($('paper-size').value === 'A3') per *= Number(settings.a3_multiplier || 2);
-      if (sides === 'TWO_SIDED') per *= Math.max(0, 1 - Number(settings.duplex_discount_percent || 0) / 100);
+      if (sides === 'TWO_SIDED' && pages >= 2) per *= Math.max(0, 1 - Number(settings.duplex_discount_percent || 0) / 100);
       let total = pages * copies * per;
       const b = $('binding').value;
       if (b === 'STAPLE') total += Number(settings.staple_fee || 0) * copies;
@@ -190,7 +212,7 @@
 
     wireSeg('mode-seg', (v) => { mode = v; });
     wireSeg('sides-seg', (v) => { sides = v; });
-    ['copies', 'manual-pages', 'paper-size', 'binding'].forEach((id) => $(id).addEventListener('input', updateEstimate));
+    ['copies', 'manual-pages', 'page-range', 'paper-size', 'binding'].forEach((id) => $(id).addEventListener('input', updateEstimate));
 
     $('file-input').addEventListener('change', (e) => {
       const f = e.target.files[0];

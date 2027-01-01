@@ -66,7 +66,7 @@ function calculatePrintCost({
   if (String(paperSize).toUpperCase() === 'A3') {
     perPage *= a3Multiplier;
   }
-  if (String(sides).toUpperCase() === 'TWO_SIDED' && duplexDiscountPct > 0) {
+  if (String(sides).toUpperCase() === 'TWO_SIDED' && safePages >= 2 && duplexDiscountPct > 0) {
     perPage *= Math.max(0, 1 - duplexDiscountPct / 100);
   }
 
